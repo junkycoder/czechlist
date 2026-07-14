@@ -1,0 +1,14 @@
+# Secrets — NIKDY do gitu (sedí na invariant „žádný secret v gitu")
+.env.local
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# běhové artefakty ukázek (checklist i jeho sidecar log)
+demo_*_CHECKLIST.md
+demo_*_CHECKLIST.md.log
+
+# OS
+.DS_Store

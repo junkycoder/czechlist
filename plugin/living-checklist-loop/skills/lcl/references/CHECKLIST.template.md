@@ -1,0 +1,103 @@
+<!-- lcl:v1 -->
+# <Název projektu>
+
+<!--
+  Jak číst tento soubor:
+  Stavy:  [ ] todo · [~] rozpracováno(owner,since) · [x] hotovo(proof) ·
+          [?] hotovo čeká na člověka(verify) · [!] blokováno(blocker) ·
+          [Q] otázka(y) k zadání(questions) · [D] chyba zadání(dispute) ·
+          [>] rozpadnuto na děti(split-into) · [-] zrušeno/sloučeno
+  Pravidlo: [x] MUSÍ mít neprázdný proof. Jinak audit vrátí zpět.
+  Zákaz blbé poslušnosti: raději [Q]/[D] než předstírané [x] na vadném zadání.
+  Tři údržbové role: rozbíječ (rozbije moc velký úkol na [>] + děti),
+    čistič (slučuje/maže/sbaluje podstromy do ## Archiv),
+    řadič (přerovnává pořadí = prioritu; volitelně prio: P0/P1/P2).
+  Audit s nálezem: odškrtni, vezmi úkol za svůj, oprav a ukaž jak má být.
+  notes: = předání kontextu dalšímu agentovi (co jsem zjistil / na co pozor).
+  Invarianty v hlavičce sekce se NEOVĚŘUJÍ — berou se jako platné.
+-->
+
+## Meta
+- lang: cs
+- version: 0.1.0
+- round: 0
+- next-id: T-004
+- lock: none
+- domains: [software, hardware]
+
+---
+
+## Nahlášené
+<!-- Vstup shora, NA OČÍCH. Píše jen člověk, může přijít i zvenku (autor nepovinný).
+     Feedback / bug / idea. 1 řádek = 1 hlášení. Má prioritu. Řeší to Údržbář. -->
+
+## Vyřešeno
+<!-- Hned pod Nahlášeným. Údržbář sem píše, jak bylo hlášení vyřízeno a v jaké verzi. -->
+<!-- Formát: - „<hlášení>" → <řešení> ve v<verze>, viz T-0xx. (Údržbář) -->
+
+---
+
+## Sekce A — <název modulu / oblasti>
+> **Popis:** <k čemu sekce je, kde žije (adresář, deska, subsystém). Pro lidi i agenty.>
+> **Definition of Done:** <kdy je sekce jako celek hotová>
+> **Invarianty (neověřovat, platí trvale):**
+> - _(zatím žádné — přibudou povýšením zralých checků)_
+
+- [ ] `T-001` <první požadavek jednou větou>
+  - why: <proč to chceme>
+  - depends-on: —
+  - proof:
+  - verify:
+  - notes:
+
+- [ ] `T-002` <druhý požadavek>
+  - why: <proč>
+  - depends-on: T-001
+  - proof:
+  - verify:
+  - notes:
+
+---
+
+## Sekce B — <další modul / oblast>
+> **Popis:** <…>
+> **Definition of Done:** <…>
+> **Invarianty (neověřovat, platí trvale):**
+> - _(zatím žádné)_
+
+- [ ] `T-003` <požadavek>
+  - why: <proč>
+  - depends-on: —
+  - proof:
+  - verify:
+  - notes:
+
+<!--
+  Rozpad velkého úkolu (moc velký → [>] + děti). Příklad:
+
+- [>] `T-010` <velký úkol>
+  - split-into: T-011, T-012
+- [ ] `T-011` <část 1>
+  - parent: T-010
+  - proof:
+- [ ] `T-012` <část 2>
+  - parent: T-010
+  - proof:
+-->
+
+---
+
+## Archiv
+<!-- Sem konsolidace stěhuje [-] položky (sloučené / sbalené podstromy).
+     ID zůstávají kvůli historii, ale nepřekáží v aktivní části. -->
+
+---
+
+<!-- Strojovy Log NENI v tomto souboru — runner ho pise „bokem" do sidecar
+     souboru CHECKLIST.md.log. V souboru je jen lidsky denik nize. -->
+
+## Deník
+<!-- VŽDY úplně na konci souboru. Lidský, sdílený (lidé i agenti). Append-only.
+     1 řádek = 1 note, formát  Autor: text  (markdown/odkazy ok).
+     Autor: "Člověk <jméno>"  nebo  "Agent #<číslo> <model> <jméno>". -->
+

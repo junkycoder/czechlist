@@ -1,0 +1,674 @@
+# Living Checklist Loop (LCL) — návrhový dokument
+
+Verze 1.0 · univerzální (nezávislé na runtime) · doména: software i hardware
+
+---
+
+## 1. Myšlenka v jedné větě
+
+Jeden markdownový soubor je jediný zdroj pravdy. Popisuje, co musí výsledek
+splňovat. Agenti (i lidé) na něm pracují ve **smyčce**: každé kolo jeden agent
+zkontroluje předchozí práci, vezme první nehotový úkol, splní ho a **zapíše
+důkaz**. Soubor v čase roste; ověřené samozřejmosti se „povyšují" do popisu
+sekce, aby je už nikdo znovu neověřoval.
+
+Cíl: rozvíjet SW i navrhovat HW pomocí jednoho rostoucího souboru požadavků,
+který drží kontext a paměť projektu nezávisle na tom, který agent zrovna běží.
+
+---
+
+## 2. Proč to funguje pro SW i HW zároveň
+
+Mechanismus nezná pojmy „kód" ani „součástka". Zná jen tři věci:
+
+1. **Položku** — něco, co musí platit o výsledku.
+2. **Důkaz** — pozorovatelný fakt, že to platí.
+3. **Postup ověření** — jak si důkaz vyrobit, když to agent neumí sám.
+
+U softwaru je důkaz typicky výstup testu, hash commitu, log CI. U hardwaru je to
+foto osazené desky, naměřená hodnota, screenshot z osciloskopu nebo věta
+„člověk ověřil dne …". Formát je stejný, mění se jen obsah pole `proof`.
+
+---
+
+## 3. Anatomie souboru
+
+Soubor má tyto bloky: **hlavičku (Meta)**, **vstup shora** (`## Nahlášené` +
+`## Vyřešeno`), **sekce** s **položkami**, a lidský **deník** (na úplném konci).
+Strojový **log** v souboru NENÍ — žije „bokem" jako sidecar soubor (§3.4).
+
+### 3.1 Meta hlavička
+
+```markdown
+<!-- lcl:v1 -->
+# <Název projektu>
+
+## Meta
+- lang: cs                # jazyk/varianta dokumentu — hlavní metadatum
+- version: 0.4.0          # verze projektu/checklistu (semver), roste s vydáními
+- round: 7                # číslo aktuálního kola
+- next-id: T-021          # další volné ID položky
+- lock: none              # none | T-014@agent-b (kdo právě drží claim)
+- domains: [software, hardware]
+```
+
+`lang` je **hlavní metadatum**: v jakém jazyce (a hlasu) je soubor psaný —
+položky, popisy, deník. Není to jen ISO kód (`cs`, `en`); může to být i **vlastní
+varianta** — dialekt nebo osobní styl (`cs-hantec`, `plzeňsky`, „firemní hantýrka").
+Dokument tím **nese identitu svých lidských tvůrců** — jejich hlas, slang, tón.
+Agent do něj píše v tomtéž jazyce/hlasu. Kanonická verze má jeden `lang`; překlady
+žijí zvlášť (viz repo `docs/BRIEF.md` + `docs/lang/`). `round` a `next-id` udržuje
+runner, aby ID nekolidovala a šla dohledat historie. `lock` je konvence proti
+souběhu (viz §7).
+
+### 3.2 Sekce = modul / oblast
+
+Nadpis `##` (nebo hlubší) dělí soubor na sekce. Každá sekce nese **popis pro
+lidi i agenty** a — a v tom je jádro — **invarianty**, tedy povýšené checky,
+které se považují za trvale platné a znovu se neověřují.
+
+```markdown
+## Autentizace
+> **Popis:** Přihlašování a správa relací. Vlastní modul `auth/`.
+> **Definition of Done:** každý endpoint vrací 401 bez tokenu; hesla nikdy v logu.
+> **Invarianty (neověřovat, platí trvale):**
+> - INV-1 · Hesla se hashují argon2id. (povýšeno v R4, důkaz: T-006)
+> - INV-2 · Žádný secret není v gitu. (povýšeno v R5, gitleaks v CI)
+```
+
+Invariant je „check, který dozrál". Agent ho bere jako axiom sekce a nemusí ho
+každé kolo znovu prokazovat — tím se šetří práce, kterou by jinak dělal pořád
+dokola.
+
+### 3.3 Položka = jeden požadavek
+
+```markdown
+- [ ] `T-014` Rate-limit na /login
+  - why: ochrana proti brute-force
+  - depends-on: T-006
+  - proof:
+  - verify:
+  - notes:
+```
+
+Pole:
+
+| pole | kdo vyplní | význam |
+|------|-----------|--------|
+| stavový box `[ ]` | agent/člověk | viz §4 |
+| `` `T-014` `` | runner | stabilní ID pro odkazy a log |
+| krátký název | autor | jednou větou co má platit |
+| `why:` | autor | proč to chceme (kontext pro další agenty) |
+| `depends-on:` | autor/agent | ID, která musí být hotová dřív |
+| `proof:` | agent po dokončení | pozorovatelný důkaz splnění |
+| `verify:` | agent | jak ověřit, když `proof` nejde vyrobit strojově |
+| `notes:` | agent při auditu/práci | co jsem zjistil, co má vědět další agent (viz §5.1) |
+| `parent:` | agent při rozpadu | ID nadřazené položky (dítě ve stromu, viz §5.4) |
+| `split-into:` | agent při rozpadu | ID dětí, na které se položka rozpadla (jen u `[>]`) |
+| `related:` | kdokoli | měkké odkazy na příbuzné položky (nezávislost, jen kontext) |
+| `prio:` | řadič / člověk | volitelná priorita `P0`/`P1`/`P2` (default P2), pomůcka pro řadiče (viz §5.5) |
+
+### 3.4 Log — sidecar, mimo checklist
+
+Strojový log **není v checklistu**. „Bokem" znamená doslova: je to **samostatný
+soubor** vedle checklistu (`CHECKLIST.md.log`), který **píše runner**, ne agent.
+Kdyby byl uvnitř, soubor by zbytečně bobtnal a člověk by ho pořád scrolloval —
+přitom ho čte málokdo. V checklistu tak zůstává jen lidský Deník (§3.5).
+
+```
+# CHECKLIST.md.log  (append-only, strojově odvozené z diffu kol)
+- R6 · agent-b · 2026-07-12T10:04Z · REOPEN T-010 · done T-011
+- R7 · agent-c · 2026-07-12T10:20Z · split T-014 · added T-021,T-022
+```
+
+Runner ho po každém přijatém kole doplní (a commitne spolu s checklistem). Slouží
+i k detekci thrashe (kolikrát se co reopenovalo). Je strojový a stručný; **kdo,
+co a proč** vlastními slovy patří do Deníku.
+
+### 3.5 Deník (jeden pro lidi i agenty)
+
+Vedle strojového Logu má soubor jeden **prostý deník** na úplném konci, pod
+`## Deník`. Píšou do něj **všichni — lidé i agenti**: dojmy, proč se něco udělalo,
+odkazy, upozornění. Volnější a lidštější než Log.
+
+Pravidla:
+
+- **Vždy na úplném konci souboru**, pod `## Deník`.
+- **Jeden řádek = jedna poznámka**, formát `Autor: text`.
+- **Text je markdown** — zvýraznění, `kód`, [odkazy](…) povolené.
+- **Append-only** jako Log: nepřepisuj cizí řádky, jen přidávej na konec.
+- **Autor** je jeden ze dvou typů:
+  - `Člověk <jméno>` — např. `Člověk Daniel Fakan Hromada`
+  - `Agent #<číslo> <model> <jméno>` — např. `Agent #007 Opus 4.8 Claude`
+
+```markdown
+## Deník
+Agent #007 Opus 4.8 Claude: rozbil jsem `T-014` — bylo to na tři moduly. Viz split.
+Člověk Daniel Fakan Hromada: souhlas, ale **prioritně** nejdřív login. Řadiči, nahoru.
+Agent #012 Sonnet 5 Claude: reopen `T-011`, backoff neměl strop. Opraveno.
+```
+
+Rozdíl proti `## Log`: Log je strojový, strukturovaný, per-kolo, „bokem"; Deník je
+lidský, volný, sdílený — **kdo, co a proč** vlastními slovy.
+
+**Historie Deníku je nedotknutelná.** Na starší řádky se NIKDY nesahá — ani
+oprava překlepu. Právě proto je Deník poctivé zrcadlo: agenti i lidé v něm
+reflektují **rozpor mezi původními plány a aktuální skutečností**, jak se v čase
+vyvíjí. Přepsat minulý zápis = přepsat paměť; to se nedělá.
+
+### 3.6 Nahlášené a Vyřešeno (lidský vstup shora)
+
+Úplně nahoře souboru (hned pod Meta, **na očích**) jsou dvě sekce pro vstup od
+lidí — protiklad Deníku, který je úplně dole.
+
+**`## Nahlášené`** — feedback, bug report nebo nápad. Píše ji **jen člověk** a
+smí přijít **i zvenku** (od někoho, kdo v projektu nedělá — proto se autor
+neuvádí povinně). Když tu něco je, má to **prioritu** a je to vidět. Jeden řádek
+= jedno hlášení.
+
+```markdown
+## Nahlášené
+- Login občas spadne na 500 po vypršení tokenu. (bug)
+- Šlo by přidat dávkování po gramech? (idea)
+```
+
+**`## Vyřešeno`** — hned pod Nahlášeným. Sem **Údržbář** (viz §5.4) zapisuje, jak
+bylo hlášení vyřízeno a v jaké **verzi**. Propojuje hlášení s položkami/verzí.
+
+```markdown
+## Vyřešeno
+- „Login 500 po tokenu" → opraveno ve v0.4.1, viz T-031. (Údržbář)
+- „Dávkování po gramech" → přijato jako T-034, plán v0.5. (Údržbář)
+```
+
+Tok: člověk hodí hlášení do `## Nahlášené` → Údržbář ho přejme, založí/opraví
+položky, po vyřízení přesune shrnutí do `## Vyřešeno` s verzí. Deníkový záznam,
+který u toho vznikne, jde jako vždy úplně **na konec** do `## Deníku`.
+
+---
+
+## 4. Stavy položky
+
+Používáme rozšířené checkbox tokeny (čitelné i v běžném markdown náhledu):
+
+| token | stav | pravidlo |
+|-------|------|----------|
+| `[ ]` | todo | nikdo na tom nedělá |
+| `[~]` | rozpracováno / zamčeno | musí mít `owner:` a `since:` |
+| `[x]` | hotovo | **musí mít neprázdný `proof:`** |
+| `[?]` | hotovo, čeká na člověka | agent to udělal, ale neumí to sám ověřit → `verify:` říká jak |
+| `[!]` | zablokováno | musí mít `blocker:` s důvodem |
+| `[Q]` | otázka(y) k zadání | agent nerozumí a chybí mu info → musí mít `questions:` (viz §5.2) |
+| `[D]` | chyba zadání (dispute) | agent tvrdí, že zadání je špatně/nesplnitelné → musí mít `dispute:` (viz §5.2) |
+| `[>]` | rozpadnuto (umbrella) | úkol byl moc velký → rozpadl se na děti; musí mít `split-into:` (viz §5.4) |
+| `[-]` | zrušeno / sloučeno | musí mít důvod; zůstává kvůli historii (i „merged into T-0xx") |
+
+Zlaté pravidlo: **`[x]` bez důkazu je neplatný stav.** Auditní krok (§5) takovou
+položku vrací zpět na `[ ]` nebo `[?]`.
+
+Druhé zlaté pravidlo: **`[x]` naohýbáním špatného zadání je taky neplatný stav.**
+Když je položka nesplnitelná nebo nejasná, správný výstup je `[D]` nebo `[Q]` —
+ne předstírané splnění.
+
+---
+
+## 5. Smyčka (loop)
+
+Každé kolo běží čerstvý agent (bez paměti minulého kola — pamatuje jen soubor).
+Kolo má pevných šest kroků:
+
+1. **Načti** celý soubor: Meta, popisy sekcí, **invarianty**, položky, log.
+   Invarianty ber jako platné, neověřuj je.
+2. **Audit předchozí práce.** Najdi poslední položku označenou `[x]` a ověř její
+   `proof`. Když důkaz nesedí nebo chybí → přepni na `[ ]`/`[?]`, zapiš do logu a
+   pokračuj krokem 3 (oprava má přednost).
+3. **Vyber úkol.** První položka v pořadí, která je `[ ]` a má splněné
+   `depends-on`. Zamkni ji: `[~]`, `owner:`, `since:`, zapiš `lock` v Meta.
+4. **Pracuj** na úkolu.
+5. **Uzavři s důkazem.**
+   - Umíš-li strojový důkaz → `[x]` + `proof:` (příkaz + jeho výstup, hash, cesta k souboru/artefaktu).
+   - Neumíš-li (typicky HW, UX, vizuál) → `[?]` + `verify:` s přesnými kroky, aby to člověk potvrdil.
+   - Zaseklo se → `[!]` + `blocker:`.
+6. **Vyčisti a rozviň.** Uvolni `lock`. Přidej řádek do logu. Volitelně:
+   přidej nové položky, které z práce vyplynuly; **povyš** zralý check na
+   invariant sekce (viz §6). Zvyš `round`.
+
+Další kolo dělá totéž — nový agent tak vždy nejdřív zkontroluje předchůdce a pak
+posune projekt o jeden úkol dál.
+
+```
+        ┌─────────────────────────────────────────────┐
+        │  načti soubor (+ invarianty jako axiomy)     │
+        ▼                                               │
+  audit posledního [x] ──chyba──► reopen [ ]/[?]        │
+        │ ok                                            │
+        ▼                                               │
+  vyber první [ ] se splněnými depends-on               │
+        │                                               │
+        ▼                                               │
+  zamkni [~] → pracuj → uzavři [x]/[?]/[!] + proof      │
+        │                                               │
+        ▼                                               │
+  log + (nové položky / povýšení invariantů) + round++ ─┘
+```
+
+---
+
+## 5.1 Sebeopravný ratchet a přenos kontextu (co z toho plyne)
+
+Dva důsledky smyčky, které stojí za to mít v návrhu explicitně — nejsou to
+náhody, jsou to hlavní přínos.
+
+### A) Reopen = převzetí vlastnictví (храповик / ratchet)
+
+Když agent v auditu (krok 2) najde chybu, neudělá jen „zamítám". Provede:
+
+1. **Odškrtne** položku (`[x]` → `[ ]`) — tím říká „tohle ještě neplatí".
+2. **Vezme si ji za svou** a rovnou **ukáže, jak to má být** — opraví to a doloží
+   novým `proof`, nebo když nemůže sám, nechá `[?]` s `verify` postupem.
+3. Do `notes:` napíše, *co* bylo špatně a *proč* je nová verze správně.
+
+V dalším kole to **zase někdo přezkoumá** (další agent nebo člověk). Vzniká
+храповик: každý průchod smí stav jen zlepšit nebo označit za rozbitý — nikdy
+tiše propustit vadu. Chyba nevydrží dvě kola. To je levná, průběžná revize
+místo jednoho velkého review na konci.
+
+### B) Kontext se skládá napříč agenty (`notes:`)
+
+Agent, který právě něco ověřil nebo opravil, drží v hlavě čerstvé poznání
+(„tady je hrana X", „tenhle modul se chová jinak než čeká zadání"). Toto poznání
+**zapíše do `notes:`** položky (a když se týká celé sekce, kandiduje to na
+invariant nebo do popisu sekce). Další agent, který sahá na navazující úkol,
+tak nezačíná od nuly — jeho kontext je předpřipravený a pochází z **více zdrojů
+zároveň**:
+
+1. **z minulého kola / tasku** — `notes:`, `proof` a `why` od předchůdce,
+2. **z vlastní analýzy** — co si k úkolu domyslí sám teď.
+
+Tím se ruší typická slabina střídajících se agentů: že každý začíná bez paměti.
+Paměť je v souboru a s každým kolem houstne.
+
+### Co z A) + B) dohromady vzniká
+
+- **Vývoj jede feature po feature.** Vždy je jasně první nehotová položka;
+  smyčka ji dotáhne s důkazem, teprve pak jde dál. Žádné rozjeté paralelní
+  polotovary bez doložení.
+- **Kontext je předžvýkaný a víc­zdrojový.** Každý agent staví na doloženém
+  stavu + zapsaných poznatcích předchůdců, ne jen na vlastním odhadu.
+
+---
+
+## 5.2 Blbuvzdornost: agent smí zpochybnit zadání
+
+Nejhorší selhání smyčky by bylo, kdyby agent „blbě poslušně" splnil vadné
+zadání a naohýbal ho tak, aby to vypadalo hotově. Proto má agent kromě splnění
+dva plnohodnotné výstupy, kterými **odmítne slepou poslušnost**:
+
+### `[Q]` — chybí mi info k pochopení (otázka nebo otázky)
+
+Když agent zadání nerozumí nebo mu chybí fakt, bez kterého ho nelze správně
+splnit, **nehádá**. Přepne položku na `[Q]` a vypíše konkrétní otázky:
+
+```markdown
+- [Q] `T-014` Rate-limit na /login
+  - why: ochrana proti brute-force
+  - questions:
+    - Q1: Jaký limit? (pokusů / okno) — 5/min? 10/5min?
+    - Q2: Limit na IP, na účet, nebo obojí?
+    - Q3: Co se stane po překročení — 429, captcha, dočasný lock?
+  - proof:
+```
+
+Položka je blokovaná, dokud někdo (člověk nebo agent, který to ví) neodpoví.
+Odpovědi se dopíší k otázkám nebo do `notes:`, položka se vrátí na `[ ]` a
+smyčka ji dokončí — už s doplněným kontextem. Otázka je legitimní výstup kola,
+ne selhání.
+
+### `[D]` — tohle zadání je špatně (dispute)
+
+Když je položka nesplnitelná, vnitřně rozporná, v konfliktu s invariantem nebo
+prostě chybná, agent ji **nesplní naoko**. Přepne na `[D]` a doloží spor:
+
+```markdown
+- [D] `T-020` Ukládej hesla reverzibilně šifrovaná pro obnovu
+  - why: uživatel chce „zapomenuté heslo" ukázat
+  - dispute: koliduje s INV-1 (hesla se hashují argon2id) i s bezpečností.
+    Návrh správného znění: „reset hesla přes jednorázový token", ne obnova.
+  - proof:
+```
+
+`[D]` je adresované člověku (nebo autorovi položky). Rozhodne se:
+buď **přijme** spor → přepíše text položky a vrátí na `[ ]`, nebo spor
+**zamítne** s odůvodněním (proč to přesto chceme) → vrátí na `[ ]` s doplněným
+kontextem. Buď jak buď, spor se zaznamená v logu a nezmizí tiše.
+
+### Pravidlo proti poslušnosti
+
+Agent nikdy neuzavře `[x]` tím, že přeformuluje důkaz tak, aby seděl na vadné
+zadání. Když si musí vybrat mezi „splnit naoko" a „přiznat problém", vždy
+přiznává problém — přes `[Q]` nebo `[D]`. Přiznat chybu (svou i v zadání) je
+žádoucí výstup, ne prohra.
+
+---
+
+## 5.3 Fail fast, fail cheap: kdy smyčku ukončit
+
+Smyčka nemá běžet do vyčerpání rozpočtu za každou cenu. Naopak — **skončí ve
+chvíli, kdy přestane dávat smysl** a řízení se vrátí člověku. Rozhodnutí padá
+vždy na začátku kola, ještě než se zavolá agent, takže zbytečné kolo nic nestojí.
+
+Smyčka se zastaví, jakmile platí kterékoli:
+
+- **Hotovo** — žádné otevřené položky. (úspěch)
+- **Deadlock** — neexistuje žádný splnitelný `[ ]` úkol; všechno otevřené je
+  `[!]`, `[Q]`, `[D]`, cizí `[~]` nebo `[?]` čekající na člověka. Nemá kdo co
+  posunout → hned člověku, bez volání agenta. (nejlevnější stop)
+- **Stagnace** — několik kol po sobě beze změny stavů. Agent se točí dokola.
+- **Thrash** — jedna položka se reopenuje pořád dokola (ping-pong mezi „hotovo"
+  a „reopen"). Nekonverguje → člověk musí rozseknout.
+- **Stará otázka/spor** — `[Q]` nebo `[D]` zůstává nezodpovězená víc než pár kol.
+  Odpověď musí dodat člověk; nemá cenu čekat ve smyčce.
+- **Rozpočet** — tvrdý strop na počet kol jako pojistka.
+- **Nevalidní kolo** — agent vrátí nekonzistentní soubor (viz runner) → stop.
+
+Prahy (kolik je „několik") jsou nastavitelné a schválně nízké. Levné a rané
+selhání s jasným důvodem je lepší než drahé bloudění. Každý stop vypíše důvod a
+co konkrétně čeká na člověka.
+
+---
+
+## 5.4 Čtyři údržbové role: rozbíječ ↕ čistič, řadič, a údržbář
+
+Úkoly nemají pevnou velikost, tak strom dýchá. O jeho tvar a zdraví se starají
+**čtyři údržbové role** — klobouky, které si agent nasadí místo posouvání feature:
+
+- **Rozbíječ** — narazí na moc velký úkol a **rozbije** ho na menší (nádech, `[>]`).
+- **Čistič** — slučuje, maže obsolete, sbaluje hotové podstromy (výdech, §5.4).
+- **Řadič** — přerovnává pořadí = prioritu (§5.5).
+- **Údržbář** — naskočí po čase, srovná posun v čase i kontextu, přejímá hlášení
+  z `## Nahlášené` a je lead pod člověkem (§5.6).
+
+Rozbíječ a čistič jsou protisíly (jeden rozšiřuje, druhý smršťuje); řadič drží
+pořadí; údržbář drží soulad s realitou a lidským vstupem. Dohromady dělají i
+nekonečný strom podúkolů zvládnutelným.
+
+### Rozbíječ — rozpad velkého úkolu (`[>]`)
+
+Když agent (často ten, co narazí na velký problém — **rozbíječ**) vezme položku a
+zjistí, že je **moc velká**, nesmí ji cpát do jednoho kola. Z principu ji
+**rozbije** na menší:
+
+```markdown
+- [>] `T-014` Rate-limiting celého API
+  - why: ochrana proti zneužití
+  - split-into: T-021, T-022, T-023
+- [ ] `T-021` Rate-limit /login
+  - parent: T-014
+- [ ] `T-022` Rate-limit /reset-password
+  - parent: T-014
+- [ ] `T-023` Sdílený counter v Redis
+  - parent: T-014
+```
+
+Rodič dostane stav `[>]` (umbrella) a `split-into:`. Sám se neřeší — je „hotový",
+až jsou hotové všechny děti; jeho `proof` pak zní „děti T-021–023 [x]".
+
+**Test na „moc velké":** úkol je moc velký, když ho nejde uzavřít jedním
+konkrétním důkazem v jednom kole, sahá do víc modulů, nebo by jeho důkaz musel
+být mlhavý. Kterákoli platí → rozpad. Rozpad je levnější než falešné `[x]`.
+
+Rozpad může jít **do libovolné hloubky** — dítě se může samo ukázat jako moc
+velké a rozpadnout dál. Tak vzniká strom.
+
+### Rozpad má cenu: umbrella se kontroluje celá
+
+Vyřešit úkol rozpadem není zadarmo. Vzniká **integrační dluh**: i když každé
+dítě zvlášť projde, celek ještě nemusí fungovat — chyba se ráda schová v tom, jak
+části spolupracují. Proto:
+
+- **Umbrella `[>]` se neuzavře, dokud nejsou všechny děti `[x]`.** Runner to
+  vynucuje: `[x]` rodič s neuzavřeným dítětem je neplatný stav.
+- **Uzavření umbrelly vyžaduje vlastní, integrační důkaz** — ne jen „děti hotové",
+  ale doklad, že *složený celek* splňuje původní (velký) požadavek. Např.
+  `proof: děti T-021–023 [x] + pytest -k e2e_ratelimit → 6 passed (end-to-end)`.
+- **Audit umbrelly = audit celého podstromu.** Když další agent audituje uzavřenou
+  umbrellu, nekontroluje jen poslední řádek — přezkoumá **celek**. Když integrace
+  padá, umbrella se reopenuje zpět na `[>]` (děti mohou zůstat `[x]`) a založí se
+  opravné dítě na chybějící lepidlo mezi nimi.
+
+Zkráceně: rozpad dovolí postupovat po malých krocích s důkazem, ale **skládání
+zpátky je taky práce s vlastním důkazem** — celek se ověřuje jako celek.
+
+### Čistič — konsolidace (pravidelně, výdech)
+
+Kdyby jen rozpadal, strom by nekontrolovaně bobtnal. Proto smyčka **pravidelně**
+(každých pár kol, nebo na povel „konsoliduj") udělá **údržbové kolo**, které
+neposouvá feature, ale uklízí:
+
+1. **Sloučí duplicity a překryvy.** Vybere kanonickou položku, ostatní přepne na
+   `[-]` s „merged into T-0xx"; unikátní `proof`/`notes` přesune do kanonické.
+2. **Povýší zralé checky** na invarianty sekce (viz §6) — mizí z aktivního seznamu.
+3. **Sbalí hotové podstromy.** Když má `[>]` rodič všechny děti `[x]`, uzavře
+   rodiče na `[x]` (proof = děti) a děti přesune do `## Archiv` jako `[-]`
+   „rolled up into T-014". ID nikdy nemizí (kvůli historii), jen se stěhují z očí.
+4. **Prořeže** mrtvé a nerelevantní položky na `[-]` s důvodem.
+5. **Přerovná** podle relevance (pořadí = priorita).
+
+Konsolidace je opak rozpadu: detail, který dozrál, se složí zpátky nahoru do
+rodiče nebo do invariantu. V aktivní části souboru zůstane jen to, na čem se
+právě pracuje.
+
+### Jak z toho vzniká zvládnutelný nekonečný strom
+
+Klíč: v souboru je **rozbalená vždy jen aktivní hranice (frontier)**, zbytek je
+složený.
+
+- **Hierarchie** = `parent:` + `split-into:`. Plochá ID (`T-###`), strom drží odkazy.
+- **Vazby** = `depends-on:` (tvrdá, řídí pořadí) a `related:` (měkká, jen kontext).
+- **Relevance** = pořadí v souboru + hloubka: agent bere první nehotový list se
+  splněnými závislostmi; hotové a nerelevantní větve jsou sbalené (invariant /
+  archiv), takže je nemusí ani číst.
+
+Rozpad rozbaluje detail *just-in-time* tam, kde je zrovna potřeba; konsolidace ho
+zase *garbage-collectuje*, jakmile dozraje. Strom může být teoreticky nekonečný —
+v paměti agenta je vždy jen tenká pracovní hranice, ne celý strom.
+
+Fail-fast (§5.3) sem sedí: když rozpad plodí děti rychleji, než se zavírají, a
+konsolidace to nedožene, je to signál trhajícího se scope → stop a revize člověkem.
+
+---
+
+## 5.5 Prioritizace: pořadí = priorita, o které se stará řadič
+
+Priorita se nedrží zvláštním polem, ale **pořadím v souboru**: agent bere vždy
+první nehotový list se splněnými závislostmi. Aby ale pořadí opravdu odpovídalo
+prioritě, má údržba **dvě kolegiální role** — jednu na obsah, druhou na pořadí:
+
+- **Čistič** (obsah). To je konsolidace z §5.4: slučuje duplicity, maže obsolete,
+  sbaluje hotové podstromy, povyšuje invarianty. Uklízí, *co* v souboru je.
+- **Řadič** (pořadí). Kolega čističe. **Nemění obsah ani stavy** — jen
+  **přerovnává** aktivní položky, aby pořadí = priorita platilo doopravdy:
+  1. **závislosti napřed** (nic nesmí být před tím, co odblokovává),
+  2. **odblokovávače nahoru** (co blokuje víc dětí, má přednost),
+  3. **vyšší `prio:` napřed** (volitelné pole `prio: P0|P1|P2`, default P2),
+  4. **stárnoucí položky bublají** (co dlouho leží, dostane šanci),
+  5. uvnitř sekce; sekce mezi sebou nepřehazuje bez pokynu člověka.
+
+Dělba práce je čistá: **čistič škrtá a slučuje, řadič řadí.** Oba běží jako
+údržbové kolo (periodicky nebo na povel „konsoliduj" / „přerovnej"), ani jeden
+neposouvá feature. Když si protiřečí (řadič chce nahoru něco, co čistič označil
+za obsolete), vyhrává čistič — nejdřív se uklidí, pak řadí.
+
+Runner zůstává hloupý a spolehlivý: bere prostě první splnitelný `[ ]` v pořadí.
+Veškerá „chytrost" priority je v tom, jak řadič to pořadí udržuje.
+
+---
+
+## 5.6 Údržbář — lead pod člověkem, most k realitě
+
+Údržbář je nejlidštější z rolí. **Naskočí až po nějakém čase** — když projekt
+delší dobu stál nebo běžel bez dozoru — a jeho úkol je srovnat **skok v čase**:
+uvědomit si, že se mezitím přirozeně **posunul kontext** (svět, priority, plány),
+a přivést soubor zpět do souladu s realitou. Dělá čtyři věci:
+
+1. **Reflektuje posun.** Do `## Deníku` (append-only, historie se nemaže) zapíše
+   rozpor mezi tím, co se kdysi plánovalo (lidmi i agenty), a tím, jak to dopadlo.
+   Deník je tak poctivé zrcadlo vývoje záměru.
+2. **Přejímá hlášení.** Bere položky z `## Nahlášené` (§3.6) — feedback, bugy,
+   nápady od lidí i zvenku — a zpracuje je: buď **rovnou opraví**, nebo, když je
+   toho víc, **deleguje s kontextem** (rozbije na položky s `notes:`, nastaví
+   prioritu). Je to **lead pod člověkem**: rozhoduje v rámci mandátu, ale člověk
+   je nad ním.
+3. **Uzavírá s verzí.** Po vyřízení přesune shrnutí do `## Vyřešeno` s číslem
+   `version` (viz Meta), takže je jasné, co a kdy se vyřešilo.
+4. **Píše si deník** jako každý — co udělal a proč.
+
+Kdy naskočí: na povel člověka, nebo když je v `## Nahlášené` nevyřízené hlášení,
+nebo když od posledního kola uplynula znatelná doba (velký časový skok v Logu).
+Údržbář neposouvá jednu feature jako běžné kolo — dělá pořádek na hranici mezi
+projektem a světem.
+
+---
+
+## 6. Povyšování na invarianty (dozrávání checků)
+
+Toto je mechanismus, kvůli kterému soubor „zmoudří" a přestane se opakovaně
+ověřovat totéž.
+
+Check se povýší na invariant sekce, když platí aspoň jedno:
+
+- byl **N-krát po sobě** ověřen jako splněný (doporučeně N = 3), nebo
+- je **strukturálně vynucený** (existuje test/lint/CI/fixture/šablona, který ho
+  hlídá automaticky každý build), nebo
+- je to **fyzikální / smluvní danost** modulu (např. „napájení je 3V3", „API je
+  verzované").
+
+Povýšení = přesun z položky do bloku `Invarianty` v hlavičce sekce, s odkazem na
+poslední důkaz a číslo kola. Od té chvíle ho agenti neověřují. Pokud se invariant
+poruší (regrese), člověk nebo audit ho **degraduje** zpět na normální položku
+`[ ]` a smyčka ho zase řeší.
+
+Dobré heuristiky:
+- Povyšuj jen to, co hlídá stroj, nebo co se fyzicky nemůže samo změnit.
+- Nikdy nepovyšuj něco, co drží jen „slib agenta bez důkazu".
+- Invariant vždy nese stopu (kdy, čím, důkaz), aby šel zpětně zpochybnit.
+
+---
+
+## 7. Souběh (agenti i lidé píší současně)
+
+Soubor je sdílený, proto potřebujeme lehkou disciplínu, ne databázi:
+
+- **Claim před prací.** Než agent začne, přepne položku na `[~]` s `owner:` a
+  `since:` a zapíše `lock:` v Meta. Jiný agent zamčenou položku přeskočí.
+- **Append-only log.** Nikdo nepřepisuje cizí řádky logu, jen přidává nové.
+- **Atomický zápis.** Runner ukládá přes „zapiš do temp + přejmenuj" a ideálně
+  po každém kole udělá commit — git je pak druhá vrstva řešení konfliktů.
+- **Stale-lock.** Claim starší než X minut (např. 30) smí kterýkoli agent
+  převzít; zapíše to do logu.
+- **Člověk má přednost.** Ruční editace se nikdy nepřepisuje; agent se jí
+  přizpůsobí v dalším kole.
+
+---
+
+## 8. Životní cyklus souboru
+
+Začne pár úkoly. V provozu roste a proměňuje se:
+
+```
+R0  3 položky, 0 invariantů        (holý start)
+R4  12 položek, 2 invarianty       (první checky dozrály)
+R9  8 aktivních položek, 6 invariantů
+    → popisy sekcí teď nesou většinu „samozřejmostí";
+      agent řeší jen skutečně otevřené věci
+```
+
+Zdravý soubor má tendenci: aktivních položek ubývá nebo stagnuje, invarianty
+přibývají, log roste. Když aktivních položek trvale přibývá rychleji než se
+zavírají, je to signál, že se scope trhá — čas na revizi člověkem.
+
+---
+
+## 9. Co je záměrně mimo rozsah
+
+- Není to issue tracker s přiřazováním lidí, story pointy a sprinty — na to máš
+  GitHub / Gitea / GitLab, kde žije repo, issues a PR. LCL je **kontraktní vrstva
+  nad repem**: „co musí platit o výsledku a jak to víme". Klidně vedle sebe —
+  položka může odkazovat na issue, issue na commit, který je důkazem.
+- Neřeší dlouhé diskuze; ty patří do `why:` zkráceně nebo do odkazu.
+- Nenahrazuje git; předpokládá ho jako spodní vrstvu historie (LCL soubor je
+  verzovaný v tom samém repu).
+
+---
+
+## 11. Napojení na Git a lidský vstup (volitelné)
+
+Vývoj vychází ze **známých flow**. Git je vždy na pozadí — i kdyby jen jako
+ideologie (jeden soubor, verzovaná historie). Navrch je **volitelné** napojení na
+běžné poskytovatele: **GitHub (primárně)**, Gitea, GitLab.
+
+Proč vůbec: LCL soubor může narůst a psát přímo do něj není pro každého. Providery
+už mají zažité konvence, takže dávají **první, user-friendly způsob vstupu**.
+
+Čtyři vstupní cesty, od nejpohodlnější:
+
+1. **Issues → úkoly.** Člověk založí Issue tam, kde je zvyklý. Issue se zpracuje
+   sem: promítne se do `## Nahlášené` nebo rovnou do položky, s odkazem na Issue.
+2. **Přímá editace souboru.** Kdo chce, edituje `CHECKLIST.md` napřímo.
+3. **Pull Request na soubor.** PR měnící soubor se **testuje proti formátu a
+   konvencím** — `runner.py --check` běží jako **CI (Actions)** a PR neprojde,
+   dokud validace nesedí (žádné `[x]` bez důkazu, špatný deník apod.).
+4. **CLI `cz`** (§12) — realtime validace při editaci.
+
+Další napojení: **Actions** spouští validaci a smyčku; **Artifacts** mohou nést
+důkazy (buildy, reporty, capture) odkazované z `proof:`.
+
+**Jak agenti sahají na providera:** přes `gh` (GitHub CLI), vlastní API, nebo
+MCP konektor. **Secrets/tokeny** si uživatel dá do `.env.local` (v `.gitignore`,
+nikdy do commitu — sedí na invariant „žádný secret v gitu"). Agent si je odtud
+načte.
+
+**Historie je lineární.** Žádné „koleje" (merge commity), žádné souběžné větve na
+jednom souboru. Používá se **rebase, squash, fast-forward** — jeden přímý proud
+commitů. To ladí s tím, že smyčka je taky lineární: jedno kolo za druhým.
+
+---
+
+## 12. CLI `cz` — lidský vstup s realtime validací
+
+Druhý, lidštější vstup je malé CLI se zkratkou **`cz`**. Edituje `CHECKLIST.md`
+v běžných flow a po každé změně **hned validuje formu** — nedovolí zápis, který
+by porušil konvence (chybějící důkaz, přepsaný deník, neznámé ID…).
+
+Typické příkazy:
+
+```
+cz check                          # zvaliduj soubor (totéž co runner --check / CI)
+cz next                           # ukaž první splnitelný úkol
+cz add "Rate-limit /login" -s Auth --why "brute-force" --dep T-006
+cz done T-014 --proof "pytest -k rl → 3 passed"
+cz block T-013 --blocker "čeká na lab"
+cz ask  T-016 --q "jaký limit?" --q "na IP nebo účet?"
+cz dispute T-020 --why "koliduje s INV-1"
+cz split T-014 --into "login;reset;redis counter"
+cz report "Login občas 500 po tokenu"     # → ## Nahlášené (lidský feedback)
+cz resolve "Login 500" --version 0.4.1 --note "viz T-031"   # → ## Vyřešeno (Údržbář)
+cz diary "reopen T-011, backoff neměl strop"
+```
+
+Každý mutující příkaz: načte soubor → provede změnu → **zvaliduje** →
+atomicky zapíše (a případně commitne). Když validace selže, nic se nezapíše a
+`cz` řekne proč. Autor pro deník/log jde z `--as` nebo `CZ_AUTHOR`
+(např. `Člověk Daniel Fakan Hromada`).
+
+---
+
+## 10. Přiložené soubory
+
+- `02_CHECKLIST.template.md` — prázdná, hned použitelná šablona.
+- `03_RUNNER.md` + `04_runner.py` — algoritmus smyčky, model-agnostický runner
+  a `--check` lint pro CI.
+- `05_AGENT_PROMPT.md` — instrukce, které agent dostává každé kolo.
+- `06_PITCH.md` — krátký pitch pro další tvůrce.
+- `cz` — CLI pro lidský vstup s realtime validací (§12).
+- `.github/workflows/lcl-validate.yml` — CI, které pouští `runner.py --check` na PR.

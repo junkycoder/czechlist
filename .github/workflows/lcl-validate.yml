@@ -1,0 +1,28 @@
+# LCL — validace formátu a konvencí na PR i push.
+# Zkopíruj do svého projektu; kontroluje CHECKLIST.md proti runner.py --check.
+name: LCL validate
+
+on:
+  pull_request:
+    paths:
+      - "CHECKLIST.md"
+      - "**/CHECKLIST.md"
+      - "runner.py"
+  push:
+    branches: [ main ]
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.x"
+      - name: LCL format & convention check
+        run: |
+          if [ -f CHECKLIST.md ]; then
+            python3 runner.py CHECKLIST.md --check
+          else
+            echo "Žádný CHECKLIST.md v rootu — přeskočeno (tooling repo)."
+          fi
