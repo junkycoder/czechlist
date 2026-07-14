@@ -2,18 +2,61 @@
 
 > **czechlist** — český checklist, co si píše (a kontroluje) sám. 🇨🇿 ✅
 
-Jeden rostoucí markdownový soubor jako živý kontrakt, který řídí vývoj softwaru
-i návrh hardwaru. Agenti (i lidé) na něm pracují ve smyčce: každé kolo jeden
-agent zkontroluje předchozí práci, vezme první nehotový úkol, splní ho a doloží
-**důkazem**. Soubor v čase roste a zmoudří.
+<sub>Nejste z Česka? Stručné zadání ve vašem jazyce:
+[English](docs/lang/en.md) · [Deutsch](docs/lang/de.md) · [Español](docs/lang/es.md) ·
+[Français](docs/lang/fr.md) · [Italiano](docs/lang/it.md) · [Polski](docs/lang/pl.md) ·
+[Русский](docs/lang/ru.md) · [中文](docs/lang/zh.md)</sub>
+
+---
+
+**Jeden soubor, který roste s projektem, pamatuje si za vás a sám se kontroluje.**
+
+`CHECKLIST.md` je zároveň *to-do list*, *paměť* i *pravidla* projektu. Pracují na něm
+lidé i AI agenti — ve smyčce, jeden po druhém: každý zkontroluje předchozí práci,
+vezme další úkol, splní ho a **doloží důkazem**. Hotové bez důkazu neprojde. Celé to
+žije v gitu, takže máte historii i „kdo, co a proč".
+
+## Co to je — polopatě
+
+Znáte to: rozdělaná práce, půlka věcí „skoro hotová", a za měsíc nikdo neví, co
+vlastně platí. LCL tomu dává řád jediným textovým souborem:
+
+- ✅ **Úkol je hotový, jen když to dokáže.** `[x]` musí mít `proof:` (příkaz, test,
+  odkaz) — žádné „mělo by fungovat".
+- 🧠 **Nic se neztratí.** Soubor je paměť projektu; co se jednou ověří, povýší se na
+  „platí trvale" a už se to neřeší dokola.
+- 🤝 **Pro lidi i agenty, pro software i hardware.** Zná jen *úkol → důkaz →
+  ověření*, ne „kód" nebo „součástku".
+- 🛑 **Neplýtvá.** Když práce přestane dávat smysl (zablokováno, točí se to
+  dokola, nezodpovězená otázka), smyčka se sama zastaví — ještě než utratí kolo.
+
+## Jak to vypadá
+
+```markdown
+## Autentizace
+- [x] `T-014` Rate-limit na /login
+  - proof: `pytest -k login_rl` → 3 passed
+- [ ] `T-015` Reset hesla přes e-mail
+  - depends-on: T-014
+  - proof:
+- [Q] `T-016` Kolik pokusů povolit, než účet zamkneme?
+  - questions:
+    - na IP, nebo na účet?
+```
+
+Runner tenhle soubor přečte, dá ho agentovi (nebo vám), zvaliduje výsledek a
+atomicky zapíše. `[x]` bez důkazu? Odmítnuto. Otázka `[Q]` bez odpovědi moc kol?
+Eskaluje na člověka.
 
 ## Proč
 
-Agenti nemají trvalou paměť a nevěří si. LCL dává projektu jediný zdroj pravdy,
-kde je paměť i kontrakt „co musí platit o výsledku". Funguje pro SW i HW, protože
-zná jen položku, důkaz a postup ověření — ne „kód" nebo „součástku".
+Agenti nemají trvalou paměť a nevěří si. Lidské projekty zase zapomínají, proč se
+kdysi něco rozhodlo. LCL dává obojímu **jediný zdroj pravdy**, kde je paměť i
+kontrakt „co musí platit o výsledku" — a vynucuje, aby „hotovo" opravdu znamenalo
+hotovo.
 
-## Klíčové vlastnosti
+<details>
+<summary><b>Všechny vlastnosti</b> (rozklikněte)</summary>
 
 - **Povinný důkaz** — `[x]` bez `proof` je neplatný stav; runner ho odmítne.
 - **Ratchet** — každé kolo začíná auditem předchůdce; nalezená chyba se odškrtne,
@@ -41,14 +84,47 @@ zná jen položku, důkaz a postup ověření — ne „kód" nebo „součástk
   (deadlock, stagnace, thrash, stará otázka/spor, rozpočet), ještě před voláním
   agenta.
 
-## Stavy položky
-
+**Stavy položky:**
 `[ ]` todo · `[~]` rozpracováno · `[x]` hotovo (proof) · `[?]` hotovo, ověří
 člověk (verify) · `[!]` blokováno (blocker) · `[Q]` otázka(y) (questions) ·
 `[D]` spor o zadání (dispute) · `[>]` rozpadnuto na děti (split-into) ·
 `[-]` zrušeno/sloučeno.
 
-## Struktura repa
+</details>
+
+## Rychlý start
+
+Potřebujete jen Python 3 (žádné závislosti). Git je volitelný, ale doporučený.
+
+```bash
+# 1a) prázdný projekt: založ si checklist ze šablony
+cp CHECKLIST.template.md CHECKLIST.md
+
+# 1b) NEBO existující codebase: naimportuj ji — audit → předvyplněný CHECKLIST.md
+python3 cz init
+
+# 2) odzkoušej smyčku bez modelu (human backend)
+python3 runner.py CHECKLIST.md --rounds 1
+
+# 3) napoj vlastního agenta (prompt na stdin, nový soubor na stdout)
+python3 runner.py CHECKLIST.md --rounds 20 --agent cmd --cmd "muj-agent" \
+  --stall 2 --max-reopens 2 --qd-patience 2 --consolidate-every 5
+```
+
+Nebo v [Coworku](https://claude.com/claude-code) nainstaluj přiložený
+`living-checklist-loop.plugin` a řekni „spusť checklist loop" / `/lcl`.
+
+## Ukázky
+
+```bash
+python3 tests/demo_mnauzilla.py   # důkaz, ratchet, [Q]/[D], deadlock stop
+python3 tests/demo_strom.py       # rozpad velkého úkolu → konsolidace podstromu
+```
+
+Obě běží přes skutečný `runner.py`, takže zároveň ověřují validaci i stopku.
+
+<details>
+<summary><b>Struktura repa</b> (rozklikněte)</summary>
 
 ```
 runner.py                 model-agnostický runner (smyčka + validace + fail-fast + --check lint)
@@ -76,34 +152,24 @@ living-checklist-loop.plugin    zabalený plugin k instalaci
 
 Strojový log každého projektu žije vedle jeho `CHECKLIST.md` jako `CHECKLIST.md.log`.
 
-## Rychlý start
+</details>
 
-```bash
-# 1a) prázdný projekt: založ si checklist ze šablony
-cp CHECKLIST.template.md CHECKLIST.md
+## Přispějte
 
-# 1b) NEBO existující codebase: naimportuj ji (audit → předvyplněný CHECKLIST.md)
-python3 cz init            # ./cz init, když je spustitelný
+Projekt je otevřený ([MIT](LICENSE)) a **kolaborace vítaná** — ať jste vývojář,
+hardwarář, nebo si jen chcete pohrát:
 
-# 2) odzkoušej smyčku bez modelu (human backend)
-python3 runner.py CHECKLIST.md --rounds 1
+- 💡 **Nápad, chyba, zpětná vazba?** Založte [issue](https://github.com/junkycoder/czechlist/issues).
+  Nemusíte umět kód — stačí popsat.
+- 🔧 **Vylepšení?** Pošlete [pull request](https://github.com/junkycoder/czechlist/pulls).
+  CI ho zkontroluje (`runner.py --check`); držte se lineární historie
+  (rebase/squash, viz [docs/GIT.md](docs/GIT.md)).
+- 🌍 **Váš jazyk chybí nebo je překlad kostrbatý?** Přidejte / opravte
+  [`docs/lang/`](docs/lang) a odkaz z [BRIEF.md](docs/BRIEF.md).
+- ⭐ Když vám dává smysl, dejte hvězdu — ať to najdou další.
 
-# 3) napoj vlastního agenta (prompt na stdin, nový soubor na stdout)
-python3 runner.py CHECKLIST.md --rounds 20 --agent cmd --cmd "muj-agent" \
-  --stall 2 --max-reopens 2 --qd-patience 2 --consolidate-every 5
-```
-
-Nebo v Coworku nainstaluj `living-checklist-loop.plugin` a řekni
-„spusť checklist loop" / `/lcl`.
-
-## Ukázky
-
-```bash
-python3 tests/demo_mnauzilla.py   # důkaz, ratchet, [Q]/[D], deadlock stop
-python3 tests/demo_strom.py       # rozpad velkého úkolu → konsolidace podstromu
-```
-
-Obě běží přes skutečný `runner.py`, takže zároveň ověřují validaci i stopku.
+Otázky a nápady klidně do [issue](https://github.com/junkycoder/czechlist/issues).
+Na hrubost není důvod; na důkaz ano. 🙂
 
 ## Licence
 
