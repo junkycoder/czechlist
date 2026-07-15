@@ -321,7 +321,15 @@ def _item_field_errors(text: str) -> list[str]:
     for block in re.split(r"(?=^\s*- \[)", text, flags=re.M):
         if re.match(r"^\s*- \[x\]", block):
             m = re.search(r"proof:[ \t]*(.*)", block)
-            if not m or not m.group(1).strip():
+            has_proof = bool(m and m.group(1).strip())
+            # Důkaz smí žít i v gitu: commit-hash `a1b2c3d` v bloku platí jako proof.
+            # Tak dozrálý projekt sbaluje hotové [x] do <details> (proof = ten commit),
+            # aniž by opakoval `proof:` pole. Strikce drží — [x] pořád MUSÍ mít důkaz,
+            # jen ho uznáme i v této formě. Hash smí nést i kontext v témž backtick-spanu:
+            # `45face3 (mblue_docs)` i `aec6010+f08ea45+...`. (ID `T-015`/`#194` se nechytí
+            # — nejsou 7+ hex znaků v řadě.)
+            has_commit = bool(re.search(r"`[^`\n]*[0-9a-f]{7,40}[^`\n]*`", block))
+            if not (has_proof or has_commit):
                 errs.append(f"[x] bez proof: {block.strip().splitlines()[0][:60]}")
         if re.match(r"^\s*- \[\?\]", block):
             if not re.search(r"verify:[ \t]*(\S.*)", block):
@@ -331,7 +339,8 @@ def _item_field_errors(text: str) -> list[str]:
                 errs.append("[!] bez blocker")
         if re.match(r"^\s*- \[Q\]", block):
             same_line = re.search(r"questions:[ \t]*(\S.*)", block)
-            sub_bullet = re.search(r"questions:[ \t]*\n\s+-\s+\S", block)
+            # odrážka `-` NEBO číslovaný seznam `1.` / `1)` — obojí je legitimní otázka
+            sub_bullet = re.search(r"questions:[ \t]*\n\s+(?:-|\d+[.)])\s+\S", block)
             if not (same_line or sub_bullet):
                 errs.append("[Q] bez questions")
         if re.match(r"^\s*- \[D\]", block):

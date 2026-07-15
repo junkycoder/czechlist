@@ -9,7 +9,8 @@ Autor pro deník: přepínač --as, nebo proměnná CZ_AUTHOR
 (např. "Člověk Daniel Fakan Hromada").
 
 Příklady:
-  cz init                        # audit codebase → předvyplněný CHECKLIST.md
+  cz sync                        # audit codebase → CHECKLIST.md (na existujícím: drift report)
+  cz doctor                      # info o projektu + stav integrace czechlistu
   cz check
   cz next
   cz add "Rate-limit /login" -s Auth --why "brute-force" --dep T-006
@@ -22,7 +23,7 @@ Příklady:
   cz resolve "Login 500" --version 0.4.1 --note "viz T-031"
   cz diary "reopen T-011, backoff neměl strop"
 """
-import argparse, datetime as dt, importlib.util, os, re, sys
+import argparse, datetime as dt, importlib.util, os, re, subprocess, sys
 
 # --- najdi a načti runner.py (vedle cz, nebo v ../) ---
 def _load_runner():
@@ -236,7 +237,7 @@ def cmd_diary(path, a):
            "diary → ## Deník")
 
 
-# --------- init: audit codebase → kostra CHECKLIST.md (paměť projektu) ---------
+# --------- audit codebase → kostra CHECKLIST.md (sdílí sync i doctor) ---------
 _IGNORE_DIRS = {".git", "__pycache__", ".venv", "venv", "env", "node_modules",
                 "dist", "build", "target", "vendor", ".mypy_cache", ".pytest_cache",
                 ".tox", ".idea", ".vscode", ".next", ".gradle", ".cache", "coverage"}
@@ -320,7 +321,7 @@ _SKELETON = """<!-- lcl:v1 -->
          [!] blokováno(blocker) · [Q] otázka(questions) · [D] spor(dispute)
          [>] rozpad(split-into) · [-] zrušeno/sloučeno
   Pravidlo: [x] MUSÍ mít neprázdný proof. Radši [Q]/[D] než falešné [x].
-  Tenhle soubor založil `cz init` jako kostru z auditu codebase — smyčka ji dopracuje.
+  Tenhle soubor založil `cz sync` jako kostru z auditu codebase — smyčka ji dopracuje.
 -->
 
 ## Meta
@@ -349,7 +350,7 @@ _SKELETON = """<!-- lcl:v1 -->
 > - _(zatím žádné — přibudou povýšením zralých checků)_
 
 - [ ] `T-001` Rozepiš codebase na sekce (moduly / oblasti) podle skutečné struktury
-  - why: init založil jen kostru; hranice modulů zná až audit kódu
+  - why: sync založil jen kostru; hranice modulů zná až audit kódu
   - depends-on: —
   - proof:
   - verify:
@@ -378,7 +379,7 @@ _SKELETON = """<!-- lcl:v1 -->
 ## Deník
 <!-- VŽDY úplně na konci. Lidský, sdílený (lidé i agenti). Append-only.
      1 řádek = 1 note, formát  Autor: text. -->
-Agent czechlist init: importováno {date} z „{root_name}". Detekce: {langs_line}; {nfiles} souborů; git {git}. Kostra + audit úkoly, zbytek dořeší smyčka.
+Agent czechlist sync: importováno {date} z „{root_name}". Detekce: {langs_line}; {nfiles} souborů; git {git}. Kostra + audit úkoly, zbytek dořeší smyčka.
 """
 
 
@@ -388,9 +389,65 @@ def _fmt_langs(langs):
     return ", ".join(f"{nm} ({n})" for nm, n in langs[:5])
 
 
-def cmd_init(path, a):
+def _mentioned(text, name):
+    """Vyskytuje se jméno modulu v textu checklistu jako slovo?"""
+    return bool(re.search(rf"\b{re.escape(name)}\b", text))
+
+
+def _git_since_lcl(root):
+    """Kolik commitů přibylo od posledního `lcl:` kola (kód se hýbe, checklist může zaostávat)."""
+    if not os.path.isdir(os.path.join(root, ".git")):
+        return None
+    try:
+        # LCL kolo se commituje různě: runner dělá `lcl: round N`, agent/skill třeba
+        # `chore(czechlist): R35`. Hledej oba markery (case-insensitive).
+        last = subprocess.run(["git", "-C", root, "log", "-i", "-E", "--grep=lcl:|czechlist",
+                               "-1", "--format=%H"], capture_output=True, text=True).stdout.strip()
+        if not last:
+            return None
+        n = subprocess.run(["git", "-C", root, "rev-list", "--count", f"{last}..HEAD"],
+                           capture_output=True, text=True).stdout.strip()
+        return int(n) if n.isdigit() else None
+    except (OSError, ValueError):
+        return None
+
+
+def _drift_report(path, root):
+    """Read-only: co projekt DNES je vs. co checklist zachycuje. NIC nezapisuje.
+    czechlist v hotovém projektu není zdroj pravdy — jen ukáže, kde realita utekla."""
+    text = R.read(path)
+    f = _audit(root)
+    name = _project_name(root, None)
+    items = R.parse_items(text)
+    open_n = len(R.open_items(text))
+    unmentioned = [d for d in f["topdirs"] if not _mentioned(text, d.rstrip("/"))]
+    print(f"cz sync: „{name}\" — realita projektu vs. CHECKLIST.md (read-only, nic nezapisuju).")
+    print(f"    checklist: kolo {R.get_round(text)}, {len(items)} položek, {open_n} otevřených; "
+          f"jazyky dnes: {_fmt_langs(f['langs'])}")
+    drift = False
+    if unmentioned:
+        drift = True
+        print(f"  ⚠ moduly, které checklist jménem nezmiňuje: {', '.join(unmentioned)}")
+        print(f"     → zvaž  cz add \"…\" -s <sekce>  nebo  cz report \"nový modul …\"")
+    if f["todos"]:
+        print(f"  · v kódu je {f['todos']}× TODO/FIXME/XXX/HACK "
+              f"(checklist pokrývá jen to, co si do něj vezmeš)")
+    n_since = _git_since_lcl(root)
+    if n_since:
+        drift = True
+        print(f"  ⚠ od posledního `lcl:` kola přibylo {n_since} commitů — "
+              f"kód se hnul, checklist možná zaostává")
+    if not drift:
+        print("  ✔ žádný zjevný drift: moduly pokryté, kód se od posledního kola nehnul.")
+    print("    (přepsat kostru jde jen s `--force`; jinak checklist patří projektu, ne nástroji.)")
+
+
+def cmd_sync(path, a):
+    # UŽ EXISTUJE → read-only drift report; czechlist v hotovém projektu není zdroj pravdy
     if os.path.exists(path) and not a.force:
-        die(f"{path} už existuje — použij --force, chceš-li ho přepsat")
+        root = os.path.dirname(os.path.abspath(path)) or "."
+        return _drift_report(path, root)
+    # NEEXISTUJE (nebo --force) → bootstrap paměti projektu z auditu codebase
     root = os.path.dirname(os.path.abspath(path)) or "."
     f = _audit(root)
     name = _project_name(root, a.name)
@@ -407,8 +464,8 @@ def cmd_init(path, a):
         todo_notes=todo_notes, date=dt.date.today().isoformat(),
         root_name=os.path.basename(root) or root)
     errs = R.lint(text)
-    if errs:  # pojistka: init nesmí nikdy vyrobit nevalidní soubor
-        print("cz: init vygeneroval nevalidní soubor (nahlas to jako bug):")
+    if errs:  # pojistka: sync nesmí nikdy vyrobit nevalidní soubor
+        print("cz: sync vygeneroval nevalidní soubor (nahlas to jako bug):")
         for e in errs:
             print(f"   - {e}")
         sys.exit(1)
@@ -417,6 +474,85 @@ def cmd_init(path, a):
     print(f"    audit: {langs_line}; {f['nfiles']} souborů; git {git}; top-level: {', '.join(f['topdirs']) or '—'}")
     print(f"    kostra + 3 audit úkoly (T-001..T-003) čekají na smyčku.")
     print(f"    další krok:  python3 runner.py {os.path.basename(path)} --rounds 1")
+
+
+# --------- doctor: info o projektu + stav integrace czechlistu (read-only) ---------
+_STATE_NAME = {" ": "todo", "~": "rozpracováno", "x": "hotovo", "?": "ověří člověk",
+               "!": "blokováno", "Q": "otázka", "D": "spor", ">": "rozpad", "-": "zrušeno"}
+_FLOW_DOCS = {"DIARY.MD", "UKOLY.MD", "ÚKOLY.MD", "AGENTS.MD", "AGENT.MD", "TODO.MD",
+              "TASKS.MD", "NOTES.MD", "CHANGELOG.MD"}
+
+
+def _sibling_docs(root, checklist_name):
+    """Průběžné .md flow dalšího deva vedle checklistu (koexistence, ne konflikt)."""
+    out = []
+    try:
+        for nm in sorted(os.listdir(root)):
+            if nm == checklist_name:
+                continue
+            up = nm.upper()
+            if up in _FLOW_DOCS or up.startswith(("ZADANI", "ZADÁNÍ", "AGENT")):
+                out.append(nm)
+    except OSError:
+        pass
+    return out
+
+
+def _dialect(text, root):
+    """Signály, že checklist přerostl skeleton a vrostl do projektu."""
+    g = []
+    if "<details" in text:
+        g.append("sbalené [x] v <details>")
+    if os.path.exists(os.path.join(root, "CHECKLIST_LOG.md")):
+        g.append("plný deník bokem (CHECKLIST_LOG.md)")
+    if re.search(r"(?m)^##\s+Log\b", text):
+        g.append("terse ## Log")
+    if re.search(r"(?m)^- domains:", text):
+        g.append("domains: v Meta")
+    return g
+
+
+def cmd_doctor(path, a):
+    """Info o projektu + stav integrace czechlistu. Čistě read-only (diagnostika)."""
+    root = os.path.dirname(os.path.abspath(path)) or "."
+    f = _audit(root)
+    name = _project_name(root, None)
+    git = "ano" if f["git"] else "ne"
+    print(f"czechlist doctor — „{name}\"")
+    print(f"  projekt:")
+    print(f"    jazyky:    {_fmt_langs(f['langs'])}")
+    print(f"    manifesty: {'; '.join(f['manifests']) or '—'}")
+    print(f"    soubory:   {f['nfiles']}   git: {git}   top-level: {', '.join(f['topdirs']) or '—'}")
+    others = _sibling_docs(root, os.path.basename(path))
+    if others:
+        print(f"    koexistuje s tvým flow: {', '.join(others)}")
+    print(f"  integrace czechlistu:")
+    if not os.path.exists(path):
+        print(f"    CHECKLIST.md: NENÍ  →  czechlist zatím není zapojený.")
+        print(f"    verdikt:  nezapojený — spusť  cz sync  (audit codebase → kostra).")
+        return
+    text = R.read(path)
+    items = R.parse_items(text)
+    counts = {}
+    for (s, _i, _d) in items:
+        counts[s] = counts.get(s, 0) + 1
+    stav = ", ".join(f"{counts[s]}× {_STATE_NAME.get(s, s)}" for s in sorted(counts)) or "prázdno"
+    errs = R.lint(text)
+    round_no = R.get_round(text)
+    print(f"    soubor:   {path}  ({len(items)} položek: {stav})")
+    print(f"    smyčka:   kolo {round_no}   next-id: {meta_get(text, 'next-id', '—')}   "
+          f"check: {'✔ OK' if not errs else f'{len(errs)} nálezů'}")
+    grown = _dialect(text, root)
+    print(f"    dialekt:  {'vrostlý — ' + ', '.join(grown) if grown else 'základní (skeleton)'}")
+    if errs:
+        v = f"má {len(errs)} nálezů z `cz check` — dorovnej je"
+    elif round_no > 0:
+        v = f"zdravě vrostlý a běží (kolo {round_no})"
+    elif items:
+        v = "založený, čeká na první kolo smyčky"
+    else:
+        v = "prázdný checklist"
+    print(f"    verdikt:  {v}")
 
 
 def main():
@@ -437,16 +573,17 @@ def main():
     s = sub.add_parser("report"); s.add_argument("text")
     s = sub.add_parser("resolve"); s.add_argument("text"); s.add_argument("--version"); s.add_argument("--note")
     s = sub.add_parser("diary"); s.add_argument("text")
-    s = sub.add_parser("init"); s.add_argument("--name"); s.add_argument("--lang", default="cs")
-    s.add_argument("--force", action="store_true")
+    s = sub.add_parser("sync", aliases=["init"]); s.add_argument("--name")
+    s.add_argument("--lang", default="cs"); s.add_argument("--force", action="store_true")
+    sub.add_parser("doctor")
 
     a = p.parse_args()
-    if a.cmd != "init" and not os.path.exists(a.file):
-        die(f"soubor {a.file} neexistuje (jsi ve složce projektu? použij -f, nebo `cz init`)")
+    if a.cmd not in ("sync", "init", "doctor") and not os.path.exists(a.file):
+        die(f"soubor {a.file} neexistuje (jsi ve složce projektu? použij -f, nebo `cz sync`)")
     {"check": cmd_check, "next": cmd_next, "add": cmd_add, "done": cmd_done,
      "block": cmd_block, "ask": cmd_ask, "dispute": cmd_dispute, "split": cmd_split,
      "report": cmd_report, "resolve": cmd_resolve, "diary": cmd_diary,
-     "init": cmd_init}[a.cmd](a.file, a)
+     "sync": cmd_sync, "init": cmd_sync, "doctor": cmd_doctor}[a.cmd](a.file, a)
 
 
 if __name__ == "__main__":

@@ -40,6 +40,14 @@ exists and the user wants to run, offer to init one.
    real IDs (`T-001`, `T-002`, …). Set Meta `next-id` and `round: 0`.
 4. Show the file. Offer to run the first round.
 
+For an **existing codebase**, `references/cz sync` audits it into a starter skeleton
+in one step. Re-running `cz sync` on a file that already exists is a **read-only drift
+report** (what the project is today vs. what the checklist captures) — never a rewrite:
+in a finished project the checklist belongs to the project, not to the tool. `cz doctor`
+reports what the project is and how deeply the loop is wired in (states, round, dialect,
+coexisting `DIARY.md`/`UKOLY.md`/… flow). Both are read-only and safe on a repo
+czechlist doesn't own.
+
 ## Run rounds here (Cowork-native)
 
 You are the agent. For **each** round, follow `references/round-protocol.md`
@@ -126,7 +134,7 @@ option list.
 - One item per round (plus an audit fix). Don't skip ahead.
 
 For quick human edits with real-time validation, use the `references/cz` CLI
-(`cz add/done/report/resolve/diary/split/check/next`). For CI, `runner.py --check`
+(`cz sync/doctor/add/done/report/resolve/diary/split/check/next`). For CI, `runner.py --check`
 lints a single file against format and conventions.
 
 See `references/EXAMPLE.md` for a filled checklist showing every state, proofs,

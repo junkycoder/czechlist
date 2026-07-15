@@ -101,7 +101,11 @@ Potřebujete jen Python 3 (žádné závislosti). Git je volitelný, ale doporu�
 cp CHECKLIST.template.md CHECKLIST.md
 
 # 1b) NEBO existující codebase: naimportuj ji — audit → předvyplněný CHECKLIST.md
-python3 cz init
+#     (opakovaně na existujícím = read-only drift report, nic nepřepíše)
+python3 cz sync
+
+# 1c) kdykoli: co je projekt zač + jak je czechlist zapojený (read-only)
+python3 cz doctor
 
 # 2) odzkoušej smyčku bez modelu (human backend)
 python3 runner.py CHECKLIST.md --rounds 1
@@ -128,7 +132,7 @@ Obě běží přes skutečný `runner.py`, takže zároveň ověřují validaci 
 
 ```
 runner.py                 model-agnostický runner (smyčka + validace + fail-fast + --check lint)
-cz                        CLI pro lidský vstup s realtime validací (vč. `cz init`)
+cz                        CLI pro lidský vstup s realtime validací (vč. `cz sync`/`cz doctor`)
 CHECKLIST.template.md      prázdná šablona k okamžitému použití
 LICENSE                    MIT
 .env.local.example         vzor pro tokeny (zkopíruj na .env.local, negituje se)
