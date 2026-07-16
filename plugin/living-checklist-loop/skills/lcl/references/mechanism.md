@@ -48,7 +48,7 @@ Strojový **log** v souboru NENÍ — žije „bokem" jako sidecar soubor (§3.4
 - version: 0.4.0          # verze projektu/checklistu (semver), roste s vydáními
 - round: 7                # číslo aktuálního kola
 - next-id: T-021          # další volné ID položky
-- lock: none              # none | T-014@agent-b (kdo právě drží claim)
+- lock: none              # none | T-014@#007 (číslo běhu, který drží claim)
 - domains: [software, hardware]
 ```
 
@@ -117,8 +117,8 @@ přitom ho čte málokdo. V checklistu tak zůstává jen lidský Deník (§3.5)
 
 ```
 # CHECKLIST.md.log  (append-only, strojově odvozené z diffu kol)
-- R6 · agent-b · 2026-07-12T10:04Z · REOPEN T-010 · done T-011
-- R7 · agent-c · 2026-07-12T10:20Z · split T-014 · added T-021,T-022
+- R6 · #007 Opus 4.8 · 2026-07-12T10:04Z · REOPEN T-010 · done T-011
+- R7 · #008 Sonnet 5 · 2026-07-12T10:20Z · split T-014 · added T-021,T-022
 ```
 
 Runner ho po každém přijatém kole doplní (a commitne spolu s checklistem). Slouží
@@ -137,24 +137,17 @@ Pravidla:
 - **Jeden řádek = jedna poznámka**, formát `Autor: text`.
 - **Text je markdown** — zvýraznění, `kód`, [odkazy](…) povolené.
 - **Append-only** jako Log: nepřepisuj cizí řádky, jen přidávej na konec.
-- **Autor** je jeden ze dvou typů:
-  - `Člověk <jméno>` — např. `Člověk Daniel Fakan Hromada`
-  - `Agent #<číslo> <model> <jméno>` — např. `Agent #007 Opus 4.8 Claude`
+- **Autor** je jeden ze dvou typů — viz §3.7.
 
 ```markdown
 ## Deník
-Agent #007 Opus 4.8 Claude: rozbil jsem `T-014` — bylo to na tři moduly. Viz split.
+Agent #007 Opus 4.8 (effort: high): rozbil jsem `T-014` — bylo to na tři moduly.
 Člověk Daniel Fakan Hromada: souhlas, ale **prioritně** nejdřív login. Řadiči, nahoru.
-Agent #012 Sonnet 5 Claude: reopen `T-011`, backoff neměl strop. Opraveno.
+Agent #012 Sonnet 5 (effort: low): reopen `T-011`, backoff neměl strop. Opraveno.
 ```
 
 Rozdíl proti `## Log`: Log je strojový, strukturovaný, per-kolo, „bokem"; Deník je
 lidský, volný, sdílený — **kdo, co a proč** vlastními slovy.
-
-**Historie Deníku je nedotknutelná.** Na starší řádky se NIKDY nesahá — ani
-oprava překlepu. Právě proto je Deník poctivé zrcadlo: agenti i lidé v něm
-reflektují **rozpor mezi původními plány a aktuální skutečností**, jak se v čase
-vyvíjí. Přepsat minulý zápis = přepsat paměť; to se nedělá.
 
 ### 3.6 Nahlášené a Vyřešeno (lidský vstup shora)
 
@@ -187,6 +180,47 @@ který u toho vznikne, jde jako vždy úplně **na konec** do `## Deníku`.
 
 ---
 
+### 3.7 Kdo je kdo — identita autora, `owner:` a `lock:`
+
+Identita je v celém souboru **jedna a tatáž**, ať jde o Deník, `owner:` nebo `lock:`.
+
+**Člověk** — `Člověk <jméno>`, např. `Člověk Daniel Fakan Hromada`.
+
+Checklist má **jednoho autora a ownera**: člověka, který projekt vlastní. „Přihlášení"
+je proto offline věc — nastavíš si jméno, nic víc. Žádné účty, hesla ani server; ten,
+kdo drží soubor, je jeho vlastník. Jméno je **nepovinné** (bez něj se prostě píše
+`Člověk`), ale když ho zadáš, drží se konvence: **maximálně tři jména, každé velkým
+písmenem, tečka povolená kvůli titulům** (`Ing. Dan Hromada`, `Daniel Fakan Hromada`).
+Není to validace kvůli validaci — jméno v Deníku čtou lidé i za rok.
+
+**Agent** — `Agent #<číslo> <model> (<nastavení>)`, např.
+`Agent #007 Opus 4.8 (effort: high)`.
+
+**Přezdívka nestačí.** `owner: agent-b` neříká nic: neví se, co ten agent uměl, ani
+za kolik. Identita agenta je **model a nastavení, se kterými běžel** — to je ta
+informace, která má cenu:
+
+- **Bez ní nejde měřit, který model na co stačil** — a bez toho měření nemůžeš
+  routovat úkoly na levnější modely (§5.5), protože nevíš, co levný model utáhne.
+  Historie souboru je jediné místo, kde ta data vznikají.
+- **Reopen dostane smysl.** „`T-011` reopenován" je stížnost. „`T-011` zavřel
+  #012 Sonnet 5 (effort: low), reopenoval #013 Opus 4.8" je **zjištění**: tenhle druh
+  úkolu na levný model není.
+- **Audit ví, čemu věřit.** Proof od modelu, který na tenhle typ položky opakovaně
+  selhal, si zaslouží přísnější pohled.
+
+`#<číslo>` je pořadové číslo běhu (drží ho ten, kdo kola pouští, §5). `lock:` nese
+totéž číslo: `lock: T-014@#007`.
+
+> Nastavení piš tak, jak reálně ovlivnilo běh (`effort`, `temperature`, `výřez`) —
+> ne celý config. Cílem je, aby šlo o rok později říct: *tohle zvládl levný model,
+> tohle ne.*
+
+**Historie Deníku je nedotknutelná.** Na starší řádky se NIKDY nesahá — ani
+oprava překlepu. Právě proto je Deník poctivé zrcadlo: agenti i lidé v něm
+reflektují **rozpor mezi původními plány a aktuální skutečností**, jak se v čase
+vyvíjí. Přepsat minulý zápis = přepsat paměť; to se nedělá.
+
 ## 4. Stavy položky
 
 Používáme rozšířené checkbox tokeny (čitelné i v běžném markdown náhledu):
@@ -194,7 +228,7 @@ Používáme rozšířené checkbox tokeny (čitelné i v běžném markdown ná
 | token | stav | pravidlo |
 |-------|------|----------|
 | `[ ]` | todo | nikdo na tom nedělá |
-| `[~]` | rozpracováno / zamčeno | musí mít `owner:` a `since:` |
+| `[~]` | rozpracováno / zamčeno | musí mít `owner:` a `since:` (identita dle §3.7) |
 | `[x]` | hotovo | **musí mít neprázdný `proof:`** |
 | `[?]` | hotovo, čeká na člověka | agent to udělal, ale neumí to sám ověřit → `verify:` říká jak |
 | `[!]` | zablokováno | musí mít `blocker:` s důvodem |

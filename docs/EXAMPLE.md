@@ -40,7 +40,7 @@
 
 - [~] `T-014` Publikovat spotřebu každých 10 s
   - why: měření pro uživatele
-  - owner: agent-b
+  - owner: Agent #007 Opus 4.8 (effort: high)
   - since: 2026-07-12T10:02Z
   - depends-on: T-012
   - proof:
@@ -92,7 +92,7 @@
 
 <!-- Strojový Log je v sidecar souboru vedle tohoto (CHECKLIST.md.log), např.:
      - R6 · agent-a · 2026-07-12T09:55Z · REOPEN T-010 · done T-011 · added T-015
-     - R6 · agent-b · 2026-07-12T10:02Z · added T-016,T-017
+     - R6 · #007 Opus 4.8 · 2026-07-12T10:02Z · added T-016,T-017
      V samotném checklistu je jen lidský Deník níže. -->
 
 ## Deník
