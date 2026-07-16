@@ -12,18 +12,35 @@ description: >-
 
 # Living Checklist Loop (LCL)
 
-Drive a project through one growing `CHECKLIST.md`. You act as the agent for each
-round: audit the predecessor, advance one item, prove it. The full design is in
+Drive a project through one growing `CHECKLIST.md`. **You are the PM, not the round
+agent.** Each round is done by a *fresh* agent you spawn; you set it up, read its
+result, and stay available to the owner while it runs. The full design is in
 `references/mechanism.md`; the exact per-round steps are in
 `references/round-protocol.md`. Read those before running rounds.
+
+## The two rules that outrank convenience
+
+**1. A fresh agent per round — never do the round inline.** Step 2 of every round is
+*audit your predecessor*. An agent auditing its own previous work is worthless: it
+already believes its own assumptions, so it re-confirms them instead of testing them.
+The independence of the audit is the entire mechanism — it is what makes `[x]` mean
+something. Doing the work yourself feels faster and quietly destroys the ratchet.
+
+**2. The round runs *beside* the human, not instead of them.** Spawn the round agent
+**in the background** and stay reachable: the owner must be able to write to you at
+any time — to steer, to add an item, to answer a `[Q]`, to sign off a `[?]`. A round
+is work, not a queue the human has to stand in. (See `references/mechanism.md` §7.)
+
+You are the PM: you read the file, compute what the round should take on, spawn the
+agent, and process what comes back. **You do not write the project's code.**
 
 ## Step 0 — figure out intent
 
 Decide which the user wants, then act:
 
 - **Init** — no checklist yet, or "založ / start a new loop" → go to *Init a checklist*.
-- **Run (Cowork-native)** — "spusť smyčku / další kolo / zkontroluj a pokračuj" and
-  you (Claude) will do the actual work on the project → go to *Run rounds here*.
+- **Run (you as PM)** — "spusť smyčku / další kolo / zkontroluj a pokračuj" → go to
+  *Run rounds here*. You spawn a fresh background agent per round.
 - **Run (automated)** — user wants hands-off / CI / an external agent to run many
   rounds unattended → go to *Automated runner*.
 
@@ -48,13 +65,30 @@ reports what the project is and how deeply the loop is wired in (states, round, 
 coexisting `DIARY.md`/`UKOLY.md`/… flow). Both are read-only and safe on a repo
 czechlist doesn't own.
 
-## Run rounds here (Cowork-native)
+## Run rounds here (you as PM)
 
-You are the agent. For **each** round, follow `references/round-protocol.md`
-literally. Before starting a round, run the **fail-fast stop check** (below); if it
-fires, stop and report — do not spend a round.
+Before starting a round, run the **fail-fast stop check** (below); if it fires, stop
+and report — do not spend a round.
 
-Per round, in order:
+**Your job per round, as PM:**
+
+1. **Set up the round prompt once, in the repo** — `LCL_ROUND_PROMPT.md` next to the
+   checklist: the round protocol plus the project's operating context (how to run the
+   tests, where the traps are, what not to touch). Any session can then find it.
+   Keep claims in it **verifiable by command, not asserted** — write "measure the
+   baseline yourself" rather than "the baseline is 411/0". A stale promise like that
+   is worse than none: an agent who sees a failure the prompt "already knows about"
+   writes off its own regression.
+2. **Spawn a fresh agent in the background** with: read `LCL_ROUND_PROMPT.md` and do
+   one round. Let it read the state itself — pre-chewing "the last `[x]` is T-099,
+   the first actionable is T-084" moves the work into *your* context, which is
+   exactly where it gets stale and wrong.
+3. **Stay available** while it runs. Answer the owner, take new items, resolve `[Q]`.
+4. **Process the result**: read the summary, sanity-check the proof, decide the next
+   round. Surface `[Q]`/`[D]`/`[?]` to the human — those are theirs, not yours.
+
+**What the round agent does** (it follows `references/round-protocol.md` literally —
+this is here so you can check its work, not so you can do it yourself):
 
 1. Read the whole `CHECKLIST.md`: Meta, section descriptions, **invariants** (treat
    as axioms — never re-verify), items, and the log.
@@ -81,8 +115,13 @@ Per round, in order:
    `notes:` for the next agent, and **promote** a matured check into the section's
    `Invarianty` (proven 3× in a row, or enforced by a test/CI/fixture, or physical).
 
-Run one round at a time unless the user asks for several. After each, briefly say
-what you audited, what you completed, and the proof.
+Run one round at a time unless the user asks for several — and one *agent* at a time
+per checklist: two rounds in flight collide on `lock:` and on the round number. After
+each, briefly say what the agent audited, what it completed, and the proof.
+
+> **If you catch yourself doing the round inline** — editing the project's files
+> yourself instead of spawning an agent — stop and spawn it. Being mid-round is not
+> an excuse to finish "just this one"; the audit you'd be setting up is worthless.
 
 ### Fail-fast stop check (before every round — costs nothing)
 

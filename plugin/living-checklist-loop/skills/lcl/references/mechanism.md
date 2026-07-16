@@ -161,10 +161,10 @@ vyvíjí. Přepsat minulý zápis = přepsat paměť; to se nedělá.
 Úplně nahoře souboru (hned pod Meta, **na očích**) jsou dvě sekce pro vstup od
 lidí — protiklad Deníku, který je úplně dole.
 
-**`## Nahlášené`** — feedback, bug report nebo nápad. Píše ji **jen člověk** a
-smí přijít **i zvenku** (od někoho, kdo v projektu nedělá — proto se autor
-neuvádí povinně). Když tu něco je, má to **prioritu** a je to vidět. Jeden řádek
-= jedno hlášení.
+**`## Nahlášené`** — feedback, bug report nebo nápad. Píše ji **člověk** (smí přijít
+**i zvenku** — od někoho, kdo v projektu nedělá, proto se autor neuvádí povinně) —
+a jako výjimka **Synchronizátor**, když najde riskantní drift codebase (§5.7). Když
+tu něco je, má to **prioritu** a je to vidět. Jeden řádek = jedno hlášení.
 
 ```markdown
 ## Nahlášené
@@ -377,14 +377,17 @@ co konkrétně čeká na člověka.
 
 ---
 
-## 5.4 Čtyři údržbové role: rozbíječ ↕ čistič, řadič, a údržbář
+## 5.4 Údržbové role: rozbíječ ↕ čistič, řadič, synchronizátor, údržbář
 
-Úkoly nemají pevnou velikost, tak strom dýchá. O jeho tvar a zdraví se starají
-**čtyři údržbové role** — klobouky, které si agent nasadí místo posouvání feature:
+Úkoly nemají pevnou velikost, tak strom dýchá. O jeho tvar a zdraví se stará **pět
+údržbových rolí** — runner je přiřazuje kolům deterministicky podle fáze projektu
+(§5.7), místo posouvání feature:
 
 - **Rozbíječ** — narazí na moc velký úkol a **rozbije** ho na menší (nádech, `[>]`).
+  Reaktivní klobouk Stavitele, ne samostatné kolo.
 - **Čistič** — slučuje, maže obsolete, sbaluje hotové podstromy (výdech, §5.4).
 - **Řadič** — přerovnává pořadí = prioritu (§5.5).
+- **Synchronizátor** — periodicky srovnává checklist se skutečnou codebase (§5.7).
 - **Údržbář** — naskočí po čase, srovná posun v čase i kontextu, přejímá hlášení
   z `## Nahlášené` a je lead pod člověkem (§5.6).
 
@@ -530,6 +533,34 @@ projektem a světem.
 
 ---
 
+## 5.7 Synchronizátor — most k codebase
+
+Údržbář drží soulad s **lidmi** (přejímá `## Nahlášené`). Jeho protějšek je
+**Synchronizátor** — drží soulad s **kódem**. Kód žije i mimo smyčku (jiní vývojáři,
+jiné větve, refaktory), a checklist tak přirozeně zaostává za realitou repozitáře.
+Synchronizátor to periodicky srovnává:
+
+- Runner mu dá **nápovědu** (`codebase_hint`): top-level moduly, které checklist
+  jménem nezmiňuje, a počet commitů od posledního LCL kola. Nápovědu si Synchronizátor
+  ověří sám (`ls`/`git log`/`grep`) — runner zůstává hloupý.
+- **Drobný drift** (nepokrytý modul / nová oblast) vyřeší sám: přidá `[ ]` položku
+  `why: objeveno Synchronizátorem`.
+- **Riskantní drift** (checklist odkazuje zmizelý/přejmenovaný kód, breaking změna)
+  nedělá naslepo — hodí řádek do `## Nahlášené` pro člověka/Údržbáře.
+- Nikdy nemaže cizí práci (храповик — smí stav jen zlepšit nebo označit za rozbitý).
+
+### Fázový rozvrh: runner přiřazuje role, kadence roste/klesá s fází
+
+Role nejsou jen „klobouky na povel" — runner je přiřazuje kolům **deterministicky**
+podle **fáze projektu** (`bootstrap` / `active` / `mature`, odvozeno z `round`, počtu
+položek a poměru hotových, nebo z Meta `- phase:`). Každá fáze má vlastní kadenci
+periodických rolí: mladý projekt syncuje a uklízí **častěji**, zralý **řidčeji**.
+Eventové role (Údržbář nad `## Nahlášené`, Čistič nad dozrálou umbrellou) přebíjejí
+periodický rozvrh; jinak běží Stavitel. Vzorec je čitelný — žádná náhoda, jen
+`round % kadence`.
+
+---
+
 ## 6. Povyšování na invarianty (dozrávání checků)
 
 Toto je mechanismus, kvůli kterému soubor „zmoudří" a přestane se opakovaně
@@ -568,6 +599,12 @@ Soubor je sdílený, proto potřebujeme lehkou disciplínu, ne databázi:
   převzít; zapíše to do logu.
 - **Člověk má přednost.** Ruční editace se nikdy nepřepisuje; agent se jí
   přizpůsobí v dalším kole.
+- **Kolo běží _vedle_ člověka, ne místo něj.** Kdo smyčku pouští (PM, hlavní
+  session, runner), **nesmí se během kola stát nedostupným**. Kolo je fresh agent
+  na pozadí; vlastník musí umět kdykoli psát — zadat, opravit směr, odbavit
+  `[Q]`/`[?]`. Kolo je práce, ne fronta, do které se člověk staví. Platí na všech
+  úrovních stejně: v CLI (runner nesmí okupovat terminál), v agentní session (spawn
+  na pozadí, ne inline práce) i v aplikaci (běžící kolo nezamyká UI).
 
 ---
 
