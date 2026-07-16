@@ -50,6 +50,7 @@ Strojový **log** v souboru NENÍ — žije „bokem" jako sidecar soubor (§3.4
 - next-id: T-021          # další volné ID položky
 - lock: none              # none | T-014@#007 (číslo běhu, který drží claim)
 - domains: [software, hardware]
+- homepage: https://…     # volitelné: web projektu (odkaz „ven“ pro lidi)
 ```
 
 `lang` je **hlavní metadatum**: v jakém jazyce (a hlasu) je soubor psaný —
@@ -59,7 +60,14 @@ Dokument tím **nese identitu svých lidských tvůrců** — jejich hlas, slang
 Agent do něj píše v tomtéž jazyce/hlasu. Kanonická verze má jeden `lang`; překlady
 žijí zvlášť (viz repo `docs/BRIEF.md` + `docs/lang/`). `round` a `next-id` udržuje
 runner, aby ID nekolidovala a šla dohledat historie. `lock` je konvence proti
-souběhu (viz §7).
+souběhu (viz §7). `homepage` je **volitelný** odkaz na web projektu — jediné pole
+mířící ven z repozitáře; klienti (appka, web) ho ukazují jako „projekt žije tady".
+
+**Popis projektu se nikam nepřidává** — je to **próza hned pod `# Nadpisem`**, přesně
+jako u README. Kdo potřebuje titulek a popis (repo stránka, náhled, sdílení), bere je
+odtud. Meta je **provozní stav** (`lock`, `round`, `next-id`), ne výkladní skříň:
+míchat do ní marketing znamená ukazovat lidem `round: 5` — a naopak skládat promo
+z pracovní hlavičky je stejná chyba z druhé strany.
 
 ### 3.2 Sekce = modul / oblast
 
@@ -239,6 +247,30 @@ Používáme rozšířené checkbox tokeny (čitelné i v běžném markdown ná
 
 Zlaté pravidlo: **`[x]` bez důkazu je neplatný stav.** Auditní krok (§5) takovou
 položku vrací zpět na `[ ]` nebo `[?]`.
+
+**Třetí zlaté pravidlo: `[x]` s neprázdným `verify:` je taky neplatný stav** — to je
+`[?]`. Ať má položka strojový `proof:` jakkoli pevný: pokud po člověku ještě něco
+chceš, není hotová, protože **`verify:` je nesplněná podmínka, ne poznámka.**
+
+Vypadá to jako hnidopišství a není: `[?]` je jediný stav, který znamená „čeká na
+člověka", takže **jen on se dá filtrovat, počítat a eskalovat** (`qd-patience`, §5.3).
+`verify:` schované v `[x]` neumí nic z toho — fail-fast ho nevidí, deadlock detektor
+ho nevidí, do inboxu se nedostane. Doloženo: projekt měl `[?] = 0`, a přitom na
+člověka čekaly čtyři nesplněné `verify` — a nikdo se to nemohl dozvědět jinak než
+čtením celého souboru.
+
+Rozhoduj podle otázky **„čekám ještě na někoho?"**, ne podle toho, kolik práce máš
+za sebou:
+
+| Situace | Stav |
+|---|---|
+| Testy zelené a **nic dalšího nepotřebuju** | `[x]` + `proof:` |
+| Testy zelené, ale **vzhled/UX/hardware musí posoudit člověk** | `[?]` + `proof:` + `verify:` |
+| Neumím ověřit vůbec | `[?]` + `verify:` |
+
+`[?]` **smí mít `proof:`** — a má, když existuje: „strojově to sedí, lidsky čeká" je
+poctivější než obojí zvlášť. Když člověk `verify` odklepne, přepíše se na `[x]`
+a kdo a kdy to potvrdil, jde do `notes:`/Deníku.
 
 Druhé zlaté pravidlo: **`[x]` naohýbáním špatného zadání je taky neplatný stav.**
 Když je položka nesplnitelná nebo nejasná, správný výstup je `[D]` nebo `[Q]` —
