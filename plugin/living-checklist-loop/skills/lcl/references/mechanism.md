@@ -269,8 +269,19 @@ za sebou:
 | Neumím ověřit vůbec | `[?]` + `verify:` |
 
 `[?]` **smí mít `proof:`** — a má, když existuje: „strojově to sedí, lidsky čeká" je
-poctivější než obojí zvlášť. Když člověk `verify` odklepne, přepíše se na `[x]`
-a kdo a kdy to potvrdil, jde do `notes:`/Deníku.
+poctivější než obojí zvlášť.
+
+**Odklep = `verify:` se vyprázdní.** Když člověk postup projde a potvrdí, položka jde
+na `[x]`, `verify:` se **smaže** a jeho splnění se zaznamená do `notes:`
+(`verify SPLNĚN — answer (<kdo>, <kdy>): …`). Neplní se tím jen formalita „`[x]`
+nesmí mít `verify`": **nesplněná podmínka a splněná podmínka nesmí vypadat stejně.**
+Kdyby `verify:` zůstal viset, další agent ani člověk nepozná, jestli se na to někdo
+podíval, nebo ne — a postup, který už proběhl, je stejně v historii souboru.
+
+> **Pozor, tohle pravidlo hlídá dohoda, ne stroj.** `runner.py --check` `[x]`
+> s neprázdným `verify:` **pustí**. Kdo píše klienta nebo runner, ať to doplní do
+> lintu — dokud tam není, je to konvence, a konvence se v LCL dřív nebo později
+> poruší (proto vůbec existuje `--check`).
 
 Druhé zlaté pravidlo: **`[x]` naohýbáním špatného zadání je taky neplatný stav.**
 Když je položka nesplnitelná nebo nejasná, správný výstup je `[D]` nebo `[Q]` —
