@@ -107,6 +107,10 @@ python3 cz sync
 # 1c) kdykoli: co je projekt zač + jak je czechlist zapojený (read-only)
 python3 cz doctor
 
+# 1d) v cizím repu, kam ses czechlist zkopíroval: aktualizuj NÁSTROJ na novější vydání
+#     (stáhne cz + runner.py z upstreamu; --check jen zjistí, --ref přišpendlí verzi)
+python3 cz update
+
 # 2) odzkoušej smyčku bez modelu (human backend)
 python3 runner.py CHECKLIST.md --rounds 1
 

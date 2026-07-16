@@ -11,6 +11,8 @@ Autor pro deník: přepínač --as, nebo proměnná CZ_AUTHOR
 Příklady:
   cz sync                        # audit codebase → CHECKLIST.md (na existujícím: drift report)
   cz doctor                      # info o projektu + stav integrace czechlistu
+  cz update                      # aktualizuj nástroj czechlist na novější verzi z upstreamu
+  cz update --check              # jen zjisti, jestli je novější (nic nezapíše)
   cz check
   cz next
   cz add "Rate-limit /login" -s Auth --why "brute-force" --dep T-006
@@ -23,7 +25,8 @@ Příklady:
   cz resolve "Login 500" --version 0.4.1 --note "viz T-031"
   cz diary "reopen T-011, backoff neměl strop"
 """
-import argparse, datetime as dt, importlib.util, os, re, subprocess, sys
+import argparse, datetime as dt, importlib.util, json, os, re, subprocess, sys
+import urllib.error, urllib.request
 
 # --- najdi a načti runner.py (vedle cz, nebo v ../) ---
 def _load_runner():
@@ -518,7 +521,7 @@ def cmd_doctor(path, a):
     f = _audit(root)
     name = _project_name(root, None)
     git = "ano" if f["git"] else "ne"
-    print(f"czechlist doctor — „{name}\"")
+    print(f"czechlist doctor — „{name}\"  (nástroj v{getattr(R, '__version__', '?')})")
     print(f"  projekt:")
     print(f"    jazyky:    {_fmt_langs(f['langs'])}")
     print(f"    manifesty: {'; '.join(f['manifests']) or '—'}")
@@ -555,6 +558,107 @@ def cmd_doctor(path, a):
     print(f"    verdikt:  {v}")
 
 
+# --------- update: aktualizuj NÁSTROJ czechlist (cz + runner.py) z upstreamu ---------
+# Pointa: v cizím repu (kam se czechlist jen zkopíroval) stáhne novější vydání a
+# přepíše lokální kopie nástroje. NEsahá na CHECKLIST.md ani na kód projektu — jen na sebe.
+CZ_REPO = "junkycoder/czechlist"
+_TOOL_CORE = ("cz", "runner.py")            # jádro nástroje — aktualizuje se vždy
+_TOOL_OPTIONAL = ("living-checklist-loop.plugin", "CHECKLIST.template.md")  # jen když už v repu jsou
+
+
+def _http_get(url, accept=None):
+    req = urllib.request.Request(url, headers={"User-Agent": "czechlist-update"})
+    if accept:
+        req.add_header("Accept", accept)
+    tok = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
+    if tok and "api.github.com" in url:          # token jen na API (ne na veřejný raw)
+        req.add_header("Authorization", f"Bearer {tok}")
+    with urllib.request.urlopen(req, timeout=20) as r:
+        return r.read()
+
+
+def _semver(tag):
+    m = re.match(r"v?(\d+)\.(\d+)\.(\d+)", (tag or "").strip())
+    return tuple(int(x) for x in m.groups()) if m else None
+
+
+def _latest_tag(repo):
+    """Nejvyšší semver tag z GitHub API. Vrátí (název_tagu, semver_n-tice) nebo None."""
+    data = json.loads(_http_get(f"https://api.github.com/repos/{repo}/tags",
+                                accept="application/vnd.github+json"))
+    best = None
+    for t in data:
+        sv = _semver(t.get("name", ""))
+        if sv and (best is None or sv > best[1]):
+            best = (t["name"], sv)
+    return best
+
+
+def cmd_update(path, a):
+    repo = a.repo or CZ_REPO
+    here = os.path.dirname(os.path.abspath(__file__))
+    local = getattr(R, "__version__", None)
+    local_sv = _semver(local)
+    print(f"cz update — nástroj czechlist v „{os.path.basename(here) or here}\"")
+    print(f"    lokální verze: {local or '?'}   upstream: {repo}")
+
+    # kam sáhnout: buď přišpendlený ref (--ref tag/větev/commit), nebo nejnovější tag
+    if a.ref:
+        ref, target_label = a.ref, a.ref
+    else:
+        try:
+            latest = _latest_tag(repo)
+        except (urllib.error.URLError, ValueError, KeyError) as e:
+            die(f"nepodařilo se zjistit nejnovější verzi z {repo}: {e}")
+        if not latest:
+            die(f"v {repo} jsem nenašel žádný semver tag (vX.Y.Z) — zkus --ref <větev>")
+        target_label, target_sv = latest
+        ref = target_label
+        print(f"    nejnovější:    {target_label}")
+        if local_sv and target_sv <= local_sv and not a.force:
+            print(f"cz: ✔ už máš nejnovější ({local}). "
+                  f"(přesto přepsat: --force · konkrétní verze/větev: --ref)")
+            return
+
+    # co aktualizovat: jádro vždy, volitelné jen když už tu leží (cizímu repu nic nepodstrkuj)
+    files = list(_TOOL_CORE) + [f for f in _TOOL_OPTIONAL if os.path.exists(os.path.join(here, f))]
+    print(f"    soubory:       {', '.join(files)}   ref: {ref}")
+    if a.check:
+        print("cz: (--check) nic jsem nezapsal; výše je, co by update stáhl.")
+        return
+
+    updated, unchanged = [], []
+    for fn in files:
+        url = f"https://raw.githubusercontent.com/{repo}/{ref}/{fn}"
+        try:
+            blob = _http_get(url)
+        except urllib.error.URLError as e:
+            die(f"stažení {fn} selhalo ({url}): {e}")
+        new = blob.decode("utf-8")
+        if fn.endswith(".py") or fn == "cz":     # sanity: nerozbij nástroj nevalidním Pythonem
+            try:
+                compile(new, fn, "exec")
+            except SyntaxError as e:
+                die(f"stažený {fn} není validní Python ({e}) — ruším, nic jsem nepřepsal")
+        target = os.path.join(here, fn)
+        old = R.read(target) if os.path.exists(target) else None
+        if old == new:
+            unchanged.append(fn); continue
+        mode = os.stat(target).st_mode if os.path.exists(target) else None
+        R.atomic_write(target, new)
+        if mode is not None:
+            os.chmod(target, mode)               # zachovej práva (spustitelnost cz)
+        updated.append(fn)
+
+    if updated:
+        print(f"cz: ✔ aktualizováno na {target_label}: {', '.join(updated)}"
+              + (f"   (beze změny: {', '.join(unchanged)})" if unchanged else ""))
+        if any(f in updated for f in _TOOL_CORE):
+            print("    (nástroj se přepsal za běhu — příští `cz`/`runner.py` už poběží z nové verze.)")
+    else:
+        print(f"cz: ✔ vše už odpovídá {target_label} — nic neměněno.")
+
+
 def main():
     p = argparse.ArgumentParser(prog="cz", description="Living Checklist Loop — lidský CLI vstup")
     p.add_argument("-f", "--file", default="CHECKLIST.md", help="cesta k checklistu")
@@ -576,14 +680,20 @@ def main():
     s = sub.add_parser("sync", aliases=["init"]); s.add_argument("--name")
     s.add_argument("--lang", default="cs"); s.add_argument("--force", action="store_true")
     sub.add_parser("doctor")
+    s = sub.add_parser("update")
+    s.add_argument("--repo", help=f"upstream owner/repo (výchozí {CZ_REPO})")
+    s.add_argument("--ref", help="přišpendli konkrétní tag/větev/commit (přeskočí porovnání verzí)")
+    s.add_argument("--check", action="store_true", help="jen zjisti, co by se stáhlo; nic nezapiš")
+    s.add_argument("--force", action="store_true", help="přepiš i když nemáš starší verzi")
 
     a = p.parse_args()
-    if a.cmd not in ("sync", "init", "doctor") and not os.path.exists(a.file):
+    if a.cmd not in ("sync", "init", "doctor", "update") and not os.path.exists(a.file):
         die(f"soubor {a.file} neexistuje (jsi ve složce projektu? použij -f, nebo `cz sync`)")
     {"check": cmd_check, "next": cmd_next, "add": cmd_add, "done": cmd_done,
      "block": cmd_block, "ask": cmd_ask, "dispute": cmd_dispute, "split": cmd_split,
      "report": cmd_report, "resolve": cmd_resolve, "diary": cmd_diary,
-     "sync": cmd_sync, "init": cmd_sync, "doctor": cmd_doctor}[a.cmd](a.file, a)
+     "sync": cmd_sync, "init": cmd_sync, "doctor": cmd_doctor,
+     "update": cmd_update}[a.cmd](a.file, a)
 
 
 if __name__ == "__main__":
