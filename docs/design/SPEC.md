@@ -229,12 +229,30 @@ Kolo má pevných šest kroků:
    - Umíš-li strojový důkaz → `[x]` + `proof:` (příkaz + jeho výstup, hash, cesta k souboru/artefaktu).
    - Neumíš-li (typicky HW, UX, vizuál) → `[?]` + `verify:` s přesnými kroky, aby to člověk potvrdil.
    - Zaseklo se → `[!]` + `blocker:`.
-6. **Vyčisti a rozviň.** Uvolni `lock`. Přidej řádek do logu. Volitelně:
-   přidej nové položky, které z práce vyplynuly; **povyš** zralý check na
-   invariant sekce (viz §6). Zvyš `round`.
+6. **Vyčisti a rozviň.** Uvolni `lock`. Přidej řádek do logu. Zapiš `round`, které
+   ti bylo přiděleno (viz níže). Volitelně: přidej nové položky, které z práce
+   vyplynuly; **povyš** zralý check na invariant sekce (viz §6).
 
 Další kolo dělá totéž — nový agent tak vždy nejdřív zkontroluje předchůdce a pak
 posune projekt o jeden úkol dál.
+
+### Číslo kola přiděluje ten, kdo kolo pouští — ne agent
+
+`round` **dostane agent zadané v promptu** a jen ho zapíše. Nebere si ho sám.
+Přiděluje ho vždy jedno místo: runner (`get_round(text) + 1`), nebo PM, který kolo
+spawnuje.
+
+Důvod je prostý: **kdo si číslo bere sám, koliduje.** Doloženo provozem — v projektu
+se 73 koly dostali dva souběžní agenti `R47` (a chybí `R32–R36`, `R38`). Přidělování
+z jednoho místa tuhle celou třídu chyb odstraní, protože pořadí zná ten, kdo spouští,
+a ne ten, kdo dopisuje.
+
+Runner na to má pojistku (odmítne kolo, jehož `round` není `předchozí + 1`). **Když
+runner neběží, tu pojistku musí nahradit PM** — jinak se `round` tiše nehýbe a s ním
+umlkne celý fail-fast (§5.3): `stall`, `max-reopens` i `qd-patience` se počítají
+v kolech, takže na zamrzlém `round` nikdy nevystřelí. Doloženo: projekt s 19 commity
+práce měl `round: 0` — a nebyla to chyba zápisu, jen tam nikdo kola nepočítal, takže
+žádná fail-fast pojistka nemohla fungovat.
 
 ```
         ┌─────────────────────────────────────────────┐

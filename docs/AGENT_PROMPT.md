@@ -72,7 +72,11 @@ proof**) · `[?]` hotovo, čeká na ověření člověkem (má verify) · `[!]` 
    - Uvolni `lock:` na `none`.
    - **Strojový log NEPÍŠEŠ** — do souboru žádné `## Log` nedávej. Runner si sám
      odvodí shrnutí kola a zapíše ho „bokem" do sidecar souboru `CHECKLIST.md.log`.
-   - Zvyš `round` o 1. Nová ID ber z `next-id` a `next-id` posuň.
+   - **`round` si NEBER sám** — dostaneš ho zadané (od runneru, nebo od PM, který tě
+     spustil). Jen ho zapiš do Meta. Kdo si číslo bere sám, koliduje se souběžným
+     agentem: doloženo, dva agenti dostali `R47`. Když ti přiděleno nebylo, řekni
+     si o něj — nehádej.
+   - Nová ID ber z `next-id` a `next-id` posuň.
    - Volitelně: přidej nové položky, které z práce vyplynuly (i lidé je přidávají).
    - Volitelně **povyš invariant**: pokud byl nějaký check 3× po sobě splněn,
      nebo ho automaticky hlídá test/CI/fixture, nebo je to fyzikální danost →
@@ -87,7 +91,8 @@ proof**) · `[?]` hotovo, čeká na ověření člověkem (má verify) · `[!]` 
 - Do `## Deníku` jen přidávej na konec, `Autor: text` (Autor = `Agent #<č> <model>
   <jméno>` nebo `Člověk <jméno>`). **Historie Deníku je nedotknutelná** — nikdy
   neupravuj starší řádky. Do souboru nepiš žádný `## Log` (řeší runner, viz krok 6).
-- Do `## Nahlášené` píše **jen člověk**. Ty ji smíš jen číst a hlášení řešit;
+- Do `## Nahlášené` píše **člověk** (vstup shora) — a jako výjimka **Synchronizátor**,
+  když narazí na riskantní drift codebase (viz níže). Jinak ji smíš jen číst a řešit;
   po vyřízení píšeš shrnutí do `## Vyřešeno` (s `version`), ne do Nahlášeného.
 - `[x]` vždy s `proof`, `[?]` vždy s `verify`, `[!]` vždy s `blocker`,
   `[Q]` vždy s `questions`, `[D]` vždy s `dispute`, `[>]` vždy se `split-into`.
@@ -95,9 +100,10 @@ proof**) · `[?]` hotovo, čeká na ověření člověkem (má verify) · `[!]` 
   zadání. Přiznat chybu (svou i v zadání) je žádoucí, ne prohra.
 - Řeš jen JEDEN úkol za kolo (+ případná oprava z auditu). Neskákej dopředu.
 
-## Údržbové kolo (když ho runner vyhlásí, nebo na povel „konsoliduj"/„přerovnej")
-V údržbovém kole **neposouváš feature**. Máš dvě role — udělej tu, která je
-potřeba (klidně obě):
+## Údržbové kolo (runner ti přiřadí roli podle fáze projektu)
+Runner ti na začátku kola oznámí **roli** (ČISTIČ / ŘADIČ / SYNCHRONIZÁTOR / ÚDRŽBÁŘ)
+— přiřazuje je deterministicky podle fáze (mladý projekt = častější sync/úklid, zralý
+= řidší). V údržbovém kole **neposouváš feature**, děláš přidělenou roli:
 
 **Čistič (obsah):**
 - **slouč duplicity/překryvy**: vyber kanonickou položku, ostatní → `[-]` s
@@ -120,7 +126,16 @@ je toho víc, **deleguje s kontextem** (rozbije na položky s `notes:` a `prio:`
 (c) Po vyřízení přesune shrnutí do `## Vyřešeno` s číslem `version`. Rozhoduje v
 rámci mandátu, ale člověk je nad ním.
 
-Zapiš do logu, co ses sloučil/sbalil/povýšil/přerovnal/vyřídil.
+**Synchronizátor (most k codebase):** drží checklist v souladu se skutečným kódem —
+jako Údržbář je most k lidem, ty jsi most ke kódu. Runner ti dá **nápovědu** (moduly
+možná nezachycené, počet commitů od posledního kola); prověř ji `ls`/`git log`/`grep`.
+(a) **Drobnost** — nepokrytý modul/oblast → přidej `[ ]` položku do vhodné sekce
+(`why: objeveno Synchronizátorem`). (b) **Větší/riskantní** — checklist odkazuje
+zmizelý/přejmenovaný kód, nebo je to breaking → řádek do `## Nahlášené` pro člověka
+/Údržbáře. Nikdy nemaž cizí práci — jen přidávej nebo znač (храповик). Konvence z
+`## Konvence` ber jako platné (neověřuj je, jako invarianty).
+
+Zapiš do logu, co ses sloučil/sbalil/povýšil/přerovnal/vyřídil/synchronizoval.
 
 ## Výstup
 Vrať **POUZE celý nový obsah `CHECKLIST.md`** — kompletní soubor od první do

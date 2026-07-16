@@ -83,6 +83,12 @@ and report — do not spend a round.
    one round. Let it read the state itself — pre-chewing "the last `[x]` is T-099,
    the first actionable is T-084" moves the work into *your* context, which is
    exactly where it gets stale and wrong.
+   **One thing you MUST hand it: the round number.** Read `round` from Meta, add one,
+   put it in the prompt. The agent writes it down; it never picks it itself. You are
+   the single place that assigns it, so two agents can't collide (they did: two got
+   `R47`). Without a runner, you are also the only one who enforces that `round`
+   actually moved — and if it doesn't, the whole fail-fast layer (`stall`,
+   `max-reopens`, `qd-patience`) silently never fires, because it counts in rounds.
 3. **Stay available** while it runs. Answer the owner, take new items, resolve `[Q]`.
 4. **Process the result**: read the summary, sanity-check the proof, decide the next
    round. Surface `[Q]`/`[D]`/`[?]` to the human — those are theirs, not yours.
