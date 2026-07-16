@@ -324,6 +324,27 @@ Odpovědi se dopíší k otázkám nebo do `notes:`, položka se vrátí na `[ ]
 smyčka ji dokončí — už s doplněným kontextem. Otázka je legitimní výstup kola,
 ne selhání.
 
+#### Komu otázka míří — `ask:`
+
+**Ne každé `[Q]` je na člověka**, a plést si to je nejdražší chyba v celé smyčce:
+lidský inbox se ucpe věcmi, které si smyčka umí zjistit sama, a projekt uvázne na
+někom, kdo zrovna sedí na callu. Rozliš dva druhy:
+
+| `ask:` | Otázka je… | Příklad | Kdo odpoví |
+|---|---|---|---|
+| `agent` | **fakt, který jde zjistit** | „Má ten uživatel ve staging DB příznak admin?" | další kolo (nebo běžící agent, co tam vidí) |
+| `human` | **rozhodnutí, preference, byznys** | „Má ten uživatel k fakturám vůbec mít přístup?" | jen člověk |
+
+Ty dvě otázky vypadají stejně a jsou to zcela různé věci: první má odpověď ve světě,
+druhá jen v hlavě vlastníka. Pravidlo: **jde-li to zjistit příkazem, dotazem nebo
+pohledem do kódu, je to `ask: agent`** — pak to udělej, ne aby to dělal člověk. Na
+`ask: human` nech jen to, co bez vlastníka nemá odpověď. Když si nejsi jistý, patří
+to člověku; falešné `ask: agent` znamená, že si smyčka odpoví sama na něco, co jí
+nepřísluší — a to je horší než počkat.
+
+Odpověď má autora: `answer (Dan, 16. 7.): …` / `answer (agent #12): …` — ať je při
+auditu vidět, o co se závěr opírá.
+
 ### `[D]` — tohle zadání je špatně (dispute)
 
 Když je položka nesplnitelná, vnitřně rozporná, v konfliktu s invariantem nebo
@@ -558,6 +579,42 @@ periodických rolí: mladý projekt syncuje a uklízí **častěji**, zralý **�
 Eventové role (Údržbář nad `## Nahlášené`, Čistič nad dozrálou umbrellou) přebíjejí
 periodický rozvrh; jinak běží Stavitel. Vzorec je čitelný — žádná náhoda, jen
 `round % kadence`.
+
+---
+
+## 5.8 Výřez — agent nedostává celý soubor, ale mapu
+
+Zralý checklist má stovky položek a stovky kilobajtů (reálně: 218 kB / 98 položek po
+73 kolech). Posílat ho celý každému kolu je **drahé a kontraproduktivní** — agent
+utopí pozornost v cizí historii, ze které pro jeho úkol neplyne nic.
+
+Proto PM/runner agentovi neposílá soubor, ale **výřez**: mapu toho, co pro tohle
+jedno kolo potřebuje vidět.
+
+**Ve výřezu musí být** (jinak kolo nemůže proběhnout poctivě):
+
+- **invarianty** dotčené sekce — jsou to axiomy, bez nich agent poruší, co nevidí;
+- **poslední `[x]` a jeho `proof`** — krok 2 je audit, bez toho ho nelze udělat;
+- **vybraná položka** celá, i s `notes:` (nosič kontextu mezi koly) a `depends-on`;
+- **popis sekce** + `Definition of Done`;
+- **provozní kontext projektu** (jak se testuje, kde jsou miny).
+
+**Ve výřezu být nemusí:** hotové `[x]` z jiných sekcí, cizí `notes:`, plná historie
+Deníku, položky bez vztahu k té vybrané.
+
+Tři důsledky, kvůli kterým to stojí za práci:
+
+1. **Menší kontext unese menší model.** Výřez a volba modelu jsou jedna věc ze dvou
+   stran — čím přesněji PM uřízne kontext, tím levnější model úkol zvládne.
+2. **Škáluje to.** Bez výřezu je strop checklistu velikost okna nejdražšího modelu.
+3. **Vynucuje to poctivost PM.** Kdo neumí říct, co agent potřebuje vidět, ten
+   projektu nerozumí — jen ho přeposílá.
+
+> **Riziko, které to nese:** agent, který vidí výřez, **nemůže zpochybnit celek**.
+> Zákaz blbé poslušnosti (§5.2) drží jen potud, kam agent dohlédne — a `[D]` na
+> zadání, jehož rozpor leží mimo výřez, nikdy nevznikne. Proto výřez **není utajení**:
+> agent musí vždy vidět, že soubor pokračuje, a smět si o zbytek říct
+> (`ask: agent` na PM). Výřez, ze kterého nejde vystoupit, je cenzura, ne úspora.
 
 ---
 
