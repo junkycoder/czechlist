@@ -419,9 +419,125 @@ def validate(before: str, after: str) -> list[str]:
 
 
 # --------------------------------------------------------------------------- #
+#  Role a fázový rozvrh — runner přiřazuje roli kola DETERMINISTICKY
+#  (žádná náhoda; vzorec je předpověditelný). Kadence se mění s fází projektu.
+# --------------------------------------------------------------------------- #
+ROLES = ("stavitel", "cistic", "radic", "synchronizator", "udrzbar")
+
+# kadence periodických rolí podle fáze: {fáze: {role: každých N kol}}
+# mladý projekt = častější sync/úklid; zralý = řidší (frontier se mění pomaleji)
+PHASE_CADENCE = {
+    "bootstrap": {"synchronizator": 4, "cistic": 3, "radic": 6},
+    "active":    {"synchronizator": 8, "cistic": 5, "radic": 7},
+    "mature":    {"synchronizator": 12, "cistic": 8, "radic": 10},
+}
+# priorita při kolizi kadence (jedno kolo = jedna role); Stavitel je default
+ROLE_PRIORITY = ("udrzbar", "synchronizator", "cistic", "radic")
+
+
+def project_phase(text: str) -> str:
+    """Fáze projektu — řídí hustotu údržbových rolí. Meta `- phase:` má přednost."""
+    m = re.search(r"(?m)^- phase:\s*(bootstrap|active|mature)\b", text)
+    if m:
+        return m.group(1)
+    items = parse_items(text)
+    n = len(items)
+    if get_round(text) <= 3 or n == 0:
+        return "bootstrap"
+    done = sum(1 for (s, _i, _d) in items if s == "x")
+    if done / n >= 0.7 and get_round(text) >= 12:
+        return "mature"
+    return "active"
+
+
+def reported_open(text: str) -> bool:
+    """Má ## Nahlášené nevyřízené hlášení? (řádek '- ' pod hlavičkou sekce)"""
+    m = re.search(r"(?m)^##\s+Nahlášené\s*$", text)
+    if not m:
+        return False
+    rest = text[m.end():]
+    nm = re.search(r"(?m)^##\s+\S", rest)
+    body = rest[:nm.start()] if nm else rest
+    return any(l.strip().startswith("- ") for l in body.splitlines())
+
+
+def role_for_round(text: str, round_no: int, phase: str | None = None,
+                   cadence: dict | None = None) -> str:
+    """Deterministicky vybere roli pro kolo. Eventové role přebíjejí rozvrh."""
+    phase = phase or project_phase(text)
+    cad = cadence if cadence is not None else PHASE_CADENCE.get(phase, PHASE_CADENCE["active"])
+    # eventové role (přebíjejí periodický rozvrh)
+    if reported_open(text):
+        return "udrzbar"           # most k lidem: čeká nevyřízené hlášení
+    if closable_umbrellas(text):
+        return "cistic"            # dozrál hotový podstrom ke sbalení
+    # periodické role dle kadence; při kolizi rozhoduje priorita
+    for role in ROLE_PRIORITY:
+        n = cad.get(role)
+        if n and round_no % n == 0:
+            return role
+    return "stavitel"
+
+
+_SKIP_DIRS = {"__pycache__", "node_modules", "vendor", "dist", "build",
+              "target", "venv", ".venv", ".git"}
+
+
+def codebase_hint(root: str, text: str) -> str:
+    """Lehká nápověda pro Synchronizátora: co v codebase je a checklist možná
+    nezachytil. NENÍ plný audit — pár faktů, zbytek si agent prověří sám."""
+    hints = []
+    try:
+        tops = [n for n in sorted(os.listdir(root))
+                if os.path.isdir(os.path.join(root, n))
+                and not n.startswith(".") and n not in _SKIP_DIRS]
+        miss = [d + "/" for d in tops if not re.search(rf"\b{re.escape(d)}\b", text)]
+        if miss:
+            hints.append("top-level moduly možná nezachycené: " + ", ".join(miss))
+    except OSError:
+        pass
+    if os.path.isdir(os.path.join(root, ".git")):
+        try:
+            last = subprocess.run(["git", "-C", root, "log", "-i", "-E",
+                                   "--grep=lcl:|czechlist", "-1", "--format=%H"],
+                                  capture_output=True, text=True).stdout.strip()
+            if last:
+                c = subprocess.run(["git", "-C", root, "rev-list", "--count",
+                                    f"{last}..HEAD"], capture_output=True, text=True).stdout.strip()
+                if c.isdigit() and int(c) > 0:
+                    hints.append(f"{c} commitů od posledního lcl kola (kód se hnul)")
+        except OSError:
+            pass
+    return "; ".join(hints)
+
+
+# --------------------------------------------------------------------------- #
 #  Prompt pro agenta (viz docs/AGENT_PROMPT.md pro plné znění)
 # --------------------------------------------------------------------------- #
-def build_prompt(text: str, agent_name: str, consolidate: bool = False) -> str:
+# Roli-specifický režim kola. Stavitel = běžné kolo (6 kroků), bez extra módu.
+_ROLE_MODE = {
+    "cistic": (">>> ÚDRŽBOVÉ KOLO — ČISTIČ <<< Neposouvej feature. Ukliď OBSAH: slouč "
+               "duplicity (→ [-] 'merged into'), povyš zralé checky na invarianty, sbal "
+               "hotové podstromy ({closable}) do rodiče [x] (s integračním důkazem) a děti "
+               "do ## Archiv, prořež mrtvé položky na [-]."),
+    "radic": (">>> ÚDRŽBOVÉ KOLO — ŘADIČ <<< Neposouvej feature, NEMĚŇ obsah ani stavy. Jen "
+              "přerovnej aktivní položky uvnitř sekcí, aby pořadí = priorita: závislosti a "
+              "odblokovávače nahoru, vyšší prio: napřed, stárnoucí bublají. Sekce nepřehazuj."),
+    "synchronizator": (">>> SYNCHRONIZAČNÍ KOLO <<< Neposouvej feature. Srovnej checklist s "
+                       "AKTUÁLNÍ codebase (prověř `ls`/`git log`/`grep`). {hint}Drobnost "
+                       "(nepokrytý modul/oblast) → přidej [ ] položku (why: objeveno "
+                       "Synchronizátorem). Větší/riskantní drift (checklist odkazuje zmizelý/"
+                       "přejmenovaný kód, breaking) → řádek do ## Nahlášené pro člověka. Nemaž "
+                       "cizí práci — jen přidávej/znač (ráčna). Zapiš do deníku, cos srovnal."),
+    "udrzbar": (">>> ÚDRŽBÁŘSKÉ KOLO <<< Neposouvej feature. Jsi lead pod člověkem: přejmi "
+                "hlášení z ## Nahlášené (oprav rovnou, nebo rozbij na položky s notes: a prio:), "
+                "po vyřízení přesuň shrnutí do ## Vyřešeno s version. Do ## Deníku reflektuj "
+                "rozpor mezi původním plánem a realitou."),
+}
+
+
+def build_prompt(text: str, agent_name: str, role: str = "stavitel",
+                 root: str = ".") -> str:
     here = os.path.dirname(os.path.abspath(__file__))
     instructions = "Postupuj podle 6 kroků smyčky. Vrať CELÝ upravený soubor."
     for cand in (os.path.join(here, "docs", "AGENT_PROMPT.md"),
@@ -431,15 +547,16 @@ def build_prompt(text: str, agent_name: str, consolidate: bool = False) -> str:
             break
         except OSError:
             continue
-    mode = ""
-    if consolidate:
-        closable = closable_umbrellas(text)
-        mode = ("\n>>> KONSOLIDAČNÍ KOLO <<< Neposouvej feature. Ukliď: slouč "
-                "duplicity (→ [-] 'merged into'), povyš zralé checky na invarianty, "
-                "sbal hotové podstromy (" + (", ".join(closable) or "žádný zrovna") +
-                ") do rodiče [x] a děti do ## Archiv, prořež mrtvé položky.\n")
+    brief = _ROLE_MODE.get(role, "")
+    if role == "cistic":
+        brief = brief.format(closable=", ".join(closable_umbrellas(text)) or "žádný zrovna")
+    elif role == "synchronizator":
+        h = codebase_hint(root, text)
+        brief = brief.format(hint=(f"Nápověda runneru: {h}. " if h else ""))
+    mode = f"\n{brief}\n" if brief else ""
     return (
         f"{instructions}\n{mode}\n"
+        f"Tvá role v tomto kole: {role.upper()}\n"
         f"Tvé jméno v tomto kole: {agent_name}\n"
         f"Aktuální čas (UTC): {dt.datetime.now(dt.timezone.utc).isoformat()}\n\n"
         f"=== ZAČÁTEK CHECKLIST.md ===\n{text}\n=== KONEC CHECKLIST.md ===\n"
@@ -478,8 +595,9 @@ def agent_cmd(cmd: str):
 #  Smyčka
 # --------------------------------------------------------------------------- #
 def loop(path: str, call_agent, max_rounds: int, guard: "LoopGuard | None" = None,
-         consolidate_every: int = 0) -> None:
+         consolidate_every: int = 0, phase_override: str | None = None) -> None:
     guard = guard or LoopGuard()
+    root = os.path.dirname(os.path.abspath(path)) or "."
     for i in range(max_rounds):
         text = read(path)
 
@@ -491,13 +609,15 @@ def loop(path: str, call_agent, max_rounds: int, guard: "LoopGuard | None" = Non
 
         text = reclaim_stale_locks(text)
         agent_name = f"agent-{chr(ord('a') + i % 26)}"
-        # konsolidační kolo: periodicky, nebo když dozrál hotový podstrom ke sbalení
+        # role kola dle fázového rozvrhu (deterministicky). --consolidate-every
+        # zůstává jako override kadence Čističe.
         next_round = get_round(text) + 1
-        do_consolidate = bool(
-            (consolidate_every and next_round % consolidate_every == 0)
-            or closable_umbrellas(text)
-        )
-        prompt = build_prompt(text, agent_name, consolidate=do_consolidate)
+        phase = phase_override or project_phase(text)
+        cadence = dict(PHASE_CADENCE.get(phase, PHASE_CADENCE["active"]))
+        if consolidate_every:
+            cadence["cistic"] = consolidate_every
+        role = role_for_round(text, next_round, phase, cadence)
+        prompt = build_prompt(text, agent_name, role=role, root=root)
         new_text = call_agent(prompt)
         errs = validate(text, new_text)
         if errs:
@@ -509,7 +629,7 @@ def loop(path: str, call_agent, max_rounds: int, guard: "LoopGuard | None" = Non
         atomic_write(path, new_text)
         append_log(path, get_round(new_text), agent_name, text, new_text)  # sidecar log
         git_commit(path, get_round(new_text))
-        print(f"✔ Kolo {get_round(new_text)} zapsáno ({agent_name}).")
+        print(f"✔ Kolo {get_round(new_text)} zapsáno ({agent_name}, role {role}, fáze {phase}).")
     print(f"⛔ rozpočet: dosažen limit {max_rounds} kol.")
 
 
@@ -526,7 +646,9 @@ def main() -> None:
     p.add_argument("--qd-patience", type=int, default=2,
                    help="stop, když [Q]/[D] zůstane nezodpovězená víc než N kol")
     p.add_argument("--consolidate-every", type=int, default=0,
-                   help="každých N kol udělej konsolidační kolo (0 = jen když dozraje podstrom)")
+                   help="override kadence Čističe: každých N kol (0 = dle fáze / dozrálý podstrom)")
+    p.add_argument("--phase", choices=["auto", "bootstrap", "active", "mature"], default="auto",
+                   help="fáze projektu (auto = odvodí z round+položek; řídí kadenci rolí)")
     p.add_argument("--check", action="store_true",
                    help="jen statická validace souboru (pro CI/PR); nic nespouští")
     a = p.parse_args()
@@ -551,7 +673,8 @@ def main() -> None:
 
     guard = LoopGuard(stall=a.stall, max_reopens=a.max_reopens,
                       qd_patience=a.qd_patience)
-    loop(a.checklist, backend, a.rounds, guard, consolidate_every=a.consolidate_every)
+    loop(a.checklist, backend, a.rounds, guard, consolidate_every=a.consolidate_every,
+         phase_override=None if a.phase == "auto" else a.phase)
 
 
 if __name__ == "__main__":

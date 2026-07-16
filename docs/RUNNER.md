@@ -49,6 +49,23 @@ Před výběrem nového úkolu agent najde poslední `[x]` (podle logu) a přezk
 její `proof`: existuje odkazovaný soubor/artefakt? projde uvedený příkaz znovu?
 Když ne → `[ ]` nebo `[?]`, zaloguj `audit <ID> REOPEN` a oprav to přednostně.
 
+## Role a fázový rozvrh
+
+Runner přiřazuje každému kolu **roli** deterministicky (žádná náhoda) — vzorec je
+předpověditelný a natahuje/zkracuje se podle **fáze projektu**:
+
+- **Stavitel** — default; posouvá jednu feature dle 6 kroků. Rozbíječ je jeho
+  reaktivní klobouk (velký úkol → `[>]`).
+- **Čistič / Řadič** — periodická údržba obsahu / pořadí (konsolidace, §5.4–5.5).
+- **Synchronizátor** — periodicky drží checklist v souladu s codebase (§5.7).
+- **Údržbář** — eventově: když je něco v `## Nahlášené` nebo po velkém časovém skoku.
+
+Fáze (`bootstrap` / `active` / `mature`) se odvodí z `round`, počtu položek a poměru
+hotových; každá má vlastní kadenci (mladý projekt = častější sync/úklid, zralý = řidší).
+Přepíšeš ji `--phase`, nebo polem `- phase:` v Meta. `--consolidate-every N` je override
+kadence Čističe. Eventové role (Údržbář, Čistič nad dozrálou umbrellou) přebíjejí rozvrh.
+Runner sám zůstává hloupý: vloží roli do promptu (viz `build_prompt`), práci dělá agent.
+
 ## Konec smyčky — fail fast, fail cheap
 
 Stopka se vyhodnocuje **na začátku kola, ještě před voláním agenta** — když nemá

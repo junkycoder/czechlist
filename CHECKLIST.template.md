@@ -9,9 +9,10 @@
           [>] rozpadnuto na děti(split-into) · [-] zrušeno/sloučeno
   Pravidlo: [x] MUSÍ mít neprázdný proof. Jinak audit vrátí zpět.
   Zákaz blbé poslušnosti: raději [Q]/[D] než předstírané [x] na vadném zadání.
-  Tři údržbové role: rozbíječ (rozbije moc velký úkol na [>] + děti),
-    čistič (slučuje/maže/sbaluje podstromy do ## Archiv),
-    řadič (přerovnává pořadí = prioritu; volitelně prio: P0/P1/P2).
+  Údržbové role (runner je přiřazuje kolům dle fáze projektu, deterministicky):
+    rozbíječ (rozbije moc velký úkol na [>] + děti) · čistič (slučuje/maže/sbaluje
+    podstromy do ## Archiv) · řadič (přerovnává pořadí = prioritu; volitelně prio: P0/P1/P2)
+    · synchronizátor (drží checklist v souladu s codebase) · údržbář (přejímá ## Nahlášené).
   Audit s nálezem: odškrtni, vezmi úkol za svůj, oprav a ukaž jak má být.
   notes: = předání kontextu dalšímu agentovi (co jsem zjistil / na co pozor).
   Invarianty v hlavičce sekce se NEOVĚŘUJÍ — berou se jako platné.
@@ -24,12 +25,13 @@
 - next-id: T-004
 - lock: none
 - domains: [software, hardware]
+<!-- volitelně: - phase: bootstrap|active|mature  (override auto-detekce; řídí kadenci rolí) -->
 
 ---
 
 ## Nahlášené
-<!-- Vstup shora, NA OČÍCH. Píše jen člověk, může přijít i zvenku (autor nepovinný).
-     Feedback / bug / idea. 1 řádek = 1 hlášení. Má prioritu. Řeší to Údržbář. -->
+<!-- Vstup shora, NA OČÍCH. Píše člověk (i zvenku, autor nepovinný) nebo Synchronizátor
+     (drift codebase). Feedback / bug / idea. 1 řádek = 1 hlášení. Řeší to Údržbář. -->
 
 ## Vyřešeno
 <!-- Hned pod Nahlášeným. Údržbář sem píše, jak bylo hlášení vyřízeno a v jaké verzi. -->
