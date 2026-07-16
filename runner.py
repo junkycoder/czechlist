@@ -29,7 +29,7 @@ import tempfile
 
 # Verze nástroje czechlist (runner + cz). Jediný zdroj pravdy pro `cz update`,
 # které podle ní pozná, jestli je v upstreamu novější vydání. Drž v souladu s git tagem vX.Y.Z.
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 STALE_LOCK_MINUTES = 30
 ID_RE = re.compile(r"`(T-\d+)`")
