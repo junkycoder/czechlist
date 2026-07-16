@@ -135,13 +135,35 @@ def commit(path, text, changed="změna"):
 
 
 # --------- příkazy ---------
+def _git_show(path, ref):
+    """Podoba souboru v <ref>. Vrací None, když to nejde (není git / soubor tam není)."""
+    d = os.path.dirname(os.path.abspath(path)) or "."
+    rel = subprocess.run(["git", "-C", d, "ls-files", "--full-name", os.path.abspath(path)],
+                         capture_output=True, text=True)
+    if rel.returncode != 0 or not rel.stdout.strip():
+        return None
+    r = subprocess.run(["git", "-C", d, "show", f"{ref}:{rel.stdout.strip()}"],
+                       capture_output=True, text=True)
+    return r.stdout if r.returncode == 0 else None
+
+
 def cmd_check(path, a):
-    errs = R.lint(R.read(path))
+    text = R.read(path)
+    errs = R.lint(text)
+    # --since: kontrola KOLA, ne jen souboru. `validate()` umí runner ve své
+    # smyčce — jenže kdo pouští kola ručním spawnem agenta, ten skrz loop()
+    # nejde a celá tahle síť (round +1, neměnná ID, append-only deník, visící
+    # zámek) mu je nedostupná. Předchozí stav vezmeme z gitu, kde stejně je.
+    if getattr(a, "since", None):
+        before = _git_show(path, a.since)
+        if before is None:
+            die(f"`{a.since}` nejde přečíst (je to git repo? je {os.path.basename(path)} commitnutý?)")
+        errs += [f"[kolo] {e}" for e in R.validate(before, text)]
     if errs:
         print(f"✘ {path}: {len(errs)} chyb:")
         [print(f"   - {e}") for e in errs]
         sys.exit(1)
-    print(f"✔ {path}: OK")
+    print(f"✔ {path}: OK" + (f" (i jako kolo proti {a.since})" if getattr(a, "since", None) else ""))
 
 
 def cmd_next(path, a):
@@ -761,7 +783,10 @@ def main():
     p.add_argument("--as", dest="as_", help="autor pro deník (nebo CZ_AUTHOR)")
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    sub.add_parser("check")
+    s = sub.add_parser("check")
+    s.add_argument("--since", metavar="REF",
+                   help="ověř i jako KOLO proti podobě v git ref (např. HEAD~1): "
+                        "round +1, neměnná ID, append-only deník, nevisící zámek")
     sub.add_parser("next")
     s = sub.add_parser("add"); s.add_argument("name"); s.add_argument("-s", "--section", required=True)
     s.add_argument("--why"); s.add_argument("--dep")
