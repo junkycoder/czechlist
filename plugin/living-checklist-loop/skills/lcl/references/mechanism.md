@@ -613,8 +613,18 @@ Tři důsledky, kvůli kterým to stojí za práci:
 > **Riziko, které to nese:** agent, který vidí výřez, **nemůže zpochybnit celek**.
 > Zákaz blbé poslušnosti (§5.2) drží jen potud, kam agent dohlédne — a `[D]` na
 > zadání, jehož rozpor leží mimo výřez, nikdy nevznikne. Proto výřez **není utajení**:
-> agent musí vždy vidět, že soubor pokračuje, a smět si o zbytek říct
-> (`ask: agent` na PM). Výřez, ze kterého nejde vystoupit, je cenzura, ne úspora.
+> agent musí vědět, že soubor pokračuje, a **smět si o zbytek říct** (`ask: agent`
+> na PM). Výřez, ze kterého nejde vystoupit, je cenzura, ne úspora.
+
+**Ale právo si říct není povinnost číst.** Doptání je **výjimka při nálezu**, ne
+rozcvička: agent pracuje s výřezem a sáhne po zbytku jen tehdy, když **konkrétně
+narazí** — odkaz vede mimo mapu, invariant si protiřečí, `depends-on` míří na
+položku, kterou nevidí. Kdo si preventivně natáhne celý soubor „pro jistotu",
+zahodil celou úsporu a je zpátky u 218 kB promptu. Načítej **líně a adresně**
+(„ukaž mi `T-055`"), ne „pošli zbytek".
+
+> **Pro PM to znamená:** na doptání odpovídej **taky výřezem**, ne dumpem souboru.
+> Agent, který si řekl o `T-055`, dostane `T-055` — ne sekci, ve které leží.
 
 ---
 
