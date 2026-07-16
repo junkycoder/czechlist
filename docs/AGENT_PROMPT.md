@@ -35,8 +35,13 @@ proof**) · `[?]` hotovo, čeká na ověření člověkem (má verify) · `[!]` 
 
 3. **Vyber úkol.** Vezmi první položku v pořadí souboru, která je `[ ]` a má
    všechna `depends-on` ve stavu `[x]`. Zamkni ji: přepiš na `[~]`, doplň
-   `owner: <tvé jméno>` a `since: <UTC čas>`, a nastav `lock:` v Meta. Zamčené
-   (`[~]`) položky jiných neber.
+   `owner: <tvá identita>` a `since: <UTC čas>`. Zamčené (`[~]`) položky jiných
+   neber.
+   **`lock:` v Meta už drží tvoje jméno** — vzal ho ten, kdo tě pustil, ještě
+   než jsi začal číst (proto ti do souboru nikdo nesáhl). Ty ho jen **zúžíš**
+   z kola na položku: `R11@<ty>` → `T-050@<ty>`. Neber si ho sám a cizí
+   nepřepisuj — když v něm nevidíš sebe, běží cizí kolo: **nic neměň a řekni to**.
+   Po dokončení kola patří do `lock:` `none`; visící zámek runner odmítne.
 
 4. **Pracuj** na vybraném úkolu (nebo na opravě z kroku 2).
 

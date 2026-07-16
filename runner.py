@@ -29,7 +29,7 @@ import tempfile
 
 # Verze nástroje czechlist (runner + cz). Jediný zdroj pravdy pro `cz update`,
 # které podle ní pozná, jestli je v upstreamu novější vydání. Drž v souladu s git tagem vX.Y.Z.
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 
 STALE_LOCK_MINUTES = 30
 ID_RE = re.compile(r"`(T-\d+)`")
@@ -145,6 +145,91 @@ def reclaim_stale_locks(text: str) -> str:
         else:
             out.append(line)
     return "".join(out)  # ponecháno konzervativně; plné uvolnění řeší validace/člověk
+
+
+# --------------------------------------------------------------------------- #
+#  Zámek kola — bere ho TEN, KDO KOLO POUŠTÍ, ne agent
+#
+#  Proč launcher: agent nepozná, že je sám. Než dočte a vybere úkol (krok 3),
+#  uběhnou minuty, po které soubor tvrdí `lock: none` — a druhé kolo si v tom
+#  okně přečte totéž, zauditovaje totéž a sáhne po téže položce. Launcher je
+#  jediný serializační bod, který o souběhu ví. Je to týž důvod, proč číslo
+#  kola přiděluje launcher a ne agent.
+#
+#  POCTIVĚ: tohle NENÍ mutex. Zámek zapsaný do souboru, který chrání, si nejde
+#  vzít atomicky — dva souběžní přečtou `none` a oba zapíšou. Proto „zapiš a
+#  ověř": po zápisu čteme zpět a kdo tam nevidí sebe, couvne. Dva se tím
+#  spolehlivě shodnou na jednom vítězi, ale je to dohoda vymáhaná zápisem.
+#  Skutečnou pojistkou zůstává, že zámek po STALE_LOCK_MINUTES vyprší.
+# --------------------------------------------------------------------------- #
+LOCK_RE = re.compile(r"(?m)^- lock:[ \t]*(.*)$")
+# `R11@Agent #031 Fable 5 since: 2026-07-16T16:50:00Z` | `T-050@#031` | `none`
+# Agent SMÍ mít mezery — dle §3.7 je identita model+nastavení („Opus 4.8
+# (effort: high)"), ne přezdívka. Proto `(.+?)`: nenasytně se roztáhne až
+# k ` since:`, takže jméno zůstane celé a razítko se neukousne do něj.
+LOCK_VAL_RE = re.compile(r"^(R\d+|T-\d+)@(.+?)(?:[ \t]+since:[ \t]*(\S+))?$")
+
+
+def lock_holder(text: str) -> tuple[str, str, str] | None:
+    """Vrátí (cíl, agent, since) živého zámku, nebo None když je volno."""
+    m = LOCK_RE.search(text)
+    if not m:
+        return None
+    val = m.group(1).strip()
+    if not val or val == "none":
+        return None
+    v = LOCK_VAL_RE.match(val)
+    if not v:
+        return None
+    return (v.group(1), v.group(2), v.group(3) or "")
+
+
+def lock_is_stale(holder: tuple[str, str, str] | None, now: dt.datetime | None = None) -> bool:
+    """Zámek bez `since:` NENÍ stárnoucí (neumíme ho datovat → nechme ho být)."""
+    if not holder or not holder[2]:
+        return False
+    now = now or dt.datetime.now(dt.timezone.utc)
+    try:
+        t = dt.datetime.fromisoformat(holder[2].replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    return (now - t).total_seconds() > STALE_LOCK_MINUTES * 60
+
+
+def set_lock(text: str, value: str) -> str:
+    """Přepíše `- lock:` v Meta. `value` je 'none' nebo 'R11@#031 since: …'."""
+    if LOCK_RE.search(text):
+        return LOCK_RE.sub(lambda _: f"- lock: {value}", text, count=1)
+    # Meta bez pole `lock:` — doplň ho za `- round:`, ať má soubor kam zamykat
+    return re.sub(r"(?m)^(- round:.*)$", rf"\1\n- lock: {value}", text, count=1)
+
+
+def take_lock(path: str, target: str, agent: str) -> tuple[bool, str]:
+    """Vezmi zámek pro `target` (R11 nebo T-050) jménem `agent`.
+    Vrací (uspěl, zpráva). Kdo drží cizí ŽIVÝ zámek, ten vyhrává — my couvneme."""
+    text = read(path)
+    holder = lock_holder(text)
+    if holder and holder[1] != agent and not lock_is_stale(holder):
+        return False, (f"zámek drží {holder[1]} na {holder[0]}"
+                       + (f" od {holder[2]}" if holder[2] else "") + " → kolo nepouštím")
+    if holder and lock_is_stale(holder):
+        print(f"⚠ zámek {holder[0]}@{holder[1]} je starší než {STALE_LOCK_MINUTES} min → přebírám")
+    stamp = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+    atomic_write(path, set_lock(text, f"{target}@{agent} since: {stamp}"))
+    # zapiš a ověř: kdo se po zápisu nevidí, prohrál souběh a couvá
+    won = lock_holder(read(path))
+    if not won or won[1] != agent:
+        return False, f"souběh: zámek mezitím vzal {won[1] if won else '?'} → couvám"
+    return True, f"zámek {target}@{agent}"
+
+
+def release_lock(path: str, agent: str) -> None:
+    """Uvolni zámek, ale JEN když je náš (cizí kolo nerozbíjej)."""
+    text = read(path)
+    holder = lock_holder(text)
+    if holder and holder[1] != agent:
+        return
+    atomic_write(path, set_lock(text, "none"))
 
 
 # --------------------------------------------------------------------------- #
@@ -356,6 +441,20 @@ def _item_field_errors(text: str) -> list[str]:
     return errs
 
 
+def _lock_errors(text: str) -> list[str]:
+    """Zámek na položce, která už není `[~]`, je lež v souboru — kdykoli, i za
+    běhu kola. Zámek KOLA (`R11@…`) se tu nehlásí: ten jen znamená, že se pracuje."""
+    h = lock_holder(text)
+    if not h or not h[0].startswith("T-"):
+        return []
+    state_by = {i: s for (s, i, _d) in parse_items(text)}
+    if h[0] not in state_by:
+        return [f"lock ukazuje na neexistující položku {h[0]}"]
+    if state_by[h[0]] != "~":
+        return [f"lock visí na {h[0]}, která už není [~] → patří 'lock: none'"]
+    return []
+
+
 def _umbrella_errors(text: str) -> list[str]:
     """umbrella se kontroluje CELÁ: [x] rodič nesmí mít neuzavřené dítě."""
     errs: list[str] = []
@@ -375,7 +474,7 @@ def _umbrella_errors(text: str) -> list[str]:
 #  lint — statická kontrola JEDNOHO souboru (pro CI / PR / cz check)
 # --------------------------------------------------------------------------- #
 def lint(text: str) -> list[str]:
-    errs = _item_field_errors(text) + _umbrella_errors(text)
+    errs = _item_field_errors(text) + _umbrella_errors(text) + _lock_errors(text)
     # duplicitní ID
     ids = [i for (_, i, _) in parse_items(text)]
     dupes = sorted({i for i in ids if ids.count(i) > 1})
@@ -414,6 +513,13 @@ def validate(before: str, after: str) -> list[str]:
     # 4) round se zvýšil o 1
     if get_round(after) != get_round(before) + 1:
         errs.append("round se nezvýšil přesně o 1")
+
+    # 5) zámek nesmí po kole viset. Kolo skončilo → `lock: none`; jinak stojí
+    #    další kolo 30 minut, než vyprší — stopka, kterou nikdo nezadal.
+    errs += _lock_errors(after)
+    h = lock_holder(after)
+    if h and h[0].startswith("R"):
+        errs.append(f"lock zůstal na kole {h[0]} → kolo skončilo, patří 'lock: none'")
 
     return errs
 
@@ -609,24 +715,40 @@ def loop(path: str, call_agent, max_rounds: int, guard: "LoopGuard | None" = Non
 
         text = reclaim_stale_locks(text)
         agent_name = f"agent-{chr(ord('a') + i % 26)}"
-        # role kola dle fázového rozvrhu (deterministicky). --consolidate-every
-        # zůstává jako override kadence Čističe.
         next_round = get_round(text) + 1
-        phase = phase_override or project_phase(text)
-        cadence = dict(PHASE_CADENCE.get(phase, PHASE_CADENCE["active"]))
-        if consolidate_every:
-            cadence["cistic"] = consolidate_every
-        role = role_for_round(text, next_round, phase, cadence)
-        prompt = build_prompt(text, agent_name, role=role, root=root)
-        new_text = call_agent(prompt)
-        errs = validate(text, new_text)
-        if errs:
-            print(f"✘ Kolo {get_round(text)+1} odmítnuto:")
-            for e in errs:
-                print(f"   - {e}")
-            print("   Soubor neuložen. Oprav agenta / zásah člověka.")
+
+        # ZÁMEK BERU TEĎ — před promptem i před voláním agenta. Agent tak čte
+        # soubor, který už je zamčený na jeho jméno, a nikdo mu do něj nesáhne
+        # od první vteřiny. Cizí živý zámek = konec (fail cheap, nula tokenů).
+        ok, msg = take_lock(path, f"R{next_round}", agent_name)
+        if not ok:
+            print(f"⛔ {msg}")
             return
-        atomic_write(path, new_text)
+        text = read(path)  # znovu: v souboru je teď náš zámek, agent ho musí vidět
+
+        try:
+            # role kola dle fázového rozvrhu (deterministicky). --consolidate-every
+            # zůstává jako override kadence Čističe.
+            phase = phase_override or project_phase(text)
+            cadence = dict(PHASE_CADENCE.get(phase, PHASE_CADENCE["active"]))
+            if consolidate_every:
+                cadence["cistic"] = consolidate_every
+            role = role_for_round(text, next_round, phase, cadence)
+            prompt = build_prompt(text, agent_name, role=role, root=root)
+            new_text = call_agent(prompt)
+            errs = validate(text, new_text)
+            if errs:
+                print(f"✘ Kolo {next_round} odmítnuto:")
+                for e in errs:
+                    print(f"   - {e}")
+                print("   Soubor neuložen. Oprav agenta / zásah člověka.")
+                return
+            atomic_write(path, new_text)
+        finally:
+            # Ať kolo dopadne jakkoli (i výjimkou z agenta), zámek po sobě uklidím.
+            # Jinak projekt stojí 30 minut, než vyprší — stopka, kterou nikdo nezadal.
+            release_lock(path, agent_name)
+
         append_log(path, get_round(new_text), agent_name, text, new_text)  # sidecar log
         git_commit(path, get_round(new_text))
         print(f"✔ Kolo {get_round(new_text)} zapsáno ({agent_name}, role {role}, fáze {phase}).")

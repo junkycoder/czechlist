@@ -240,6 +240,32 @@ def cmd_diary(path, a):
            "diary → ## Deník")
 
 
+def cmd_lock(path, a):
+    """Zámek kola pro toho, kdo kolo pouští RUČNĚ (bez runneru) — typicky PM,
+    který spawnuje agenta. Vem ho DŘÍV, než agent naběhne: agent pak čte soubor
+    už zamčený a nikdo mu do něj nesáhne od první vteřiny."""
+    h = R.lock_holder(R.read(path))
+    if a.action == "status":
+        if not h:
+            print("cz: lock: none — volno")
+        else:
+            stale = " (VYPRŠELÝ, jde přebrat)" if R.lock_is_stale(h) else ""
+            print(f"cz: lock: {h[0]}@{h[1]}" + (f" since: {h[2]}" if h[2] else "") + stale)
+        return
+    if a.action == "release":
+        if h and not a.agent:
+            die(f"zámek drží {h[1]} — uvolnit cizí jde jen s --agent {h[1]}")
+        R.release_lock(path, a.agent or (h[1] if h else ""))
+        print("cz: OK (lock → none)")
+        return
+    # take
+    if not a.agent:
+        die("`cz lock take` chce --agent (tvoje identita = model+nastavení, viz §3.7)")
+    ok, msg = R.take_lock(path, a.round or f"R{R.get_round(R.read(path)) + 1}", a.agent)
+    print(("cz: OK — " if ok else "cz: ⛔ ") + msg)
+    sys.exit(0 if ok else 1)
+
+
 # --------- audit codebase → kostra CHECKLIST.md (sdílí sync i doctor) ---------
 _IGNORE_DIRS = {".git", "__pycache__", ".venv", "venv", "env", "node_modules",
                 "dist", "build", "target", "vendor", ".mypy_cache", ".pytest_cache",
@@ -747,6 +773,10 @@ def main():
     s = sub.add_parser("report"); s.add_argument("text")
     s = sub.add_parser("resolve"); s.add_argument("text"); s.add_argument("--version"); s.add_argument("--note")
     s = sub.add_parser("diary"); s.add_argument("text")
+    s = sub.add_parser("lock", help="zámek kola (bere ho ten, kdo kolo pouští)")
+    s.add_argument("action", choices=["take", "release", "status"], nargs="?", default="status")
+    s.add_argument("--agent", help="tvoje identita, např. '#031 Fable 5'")
+    s.add_argument("--round", help="cíl zámku, např. R11 (výchozí: round+1)")
     s = sub.add_parser("sync", aliases=["init"]); s.add_argument("--name")
     s.add_argument("--lang", default="cs"); s.add_argument("--force", action="store_true")
     sub.add_parser("doctor")
@@ -762,7 +792,7 @@ def main():
     {"check": cmd_check, "next": cmd_next, "add": cmd_add, "done": cmd_done,
      "block": cmd_block, "ask": cmd_ask, "dispute": cmd_dispute, "split": cmd_split,
      "report": cmd_report, "resolve": cmd_resolve, "diary": cmd_diary,
-     "sync": cmd_sync, "init": cmd_sync, "doctor": cmd_doctor,
+     "lock": cmd_lock, "sync": cmd_sync, "init": cmd_sync, "doctor": cmd_doctor,
      "update": cmd_update}[a.cmd](a.file, a)
 
 

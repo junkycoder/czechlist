@@ -11,10 +11,12 @@ loop(checklist_path, call_agent, max_rounds):
     text        = read(checklist_path)
     if all_done(text): stop("hotovo")           # žádná [ ] / [~] / [!]
     reclaim_stale_locks(text)                    # claim starší než 30 min
+    take_lock(path, "R<n>", agent) or stop(…)    # ZÁMEK PŘED agentem; cizí → konec
     prompt      = build_prompt(text)             # viz AGENT_PROMPT.md
     new_text    = call_agent(prompt)             # <-- jediné místo závislé na modelu
     validate(new_text)                           # invarianty formátu, viz níže
     atomic_write(checklist_path, new_text)       # temp + rename
+    release_lock(path, agent)                    # i když kolo spadne (finally)
     git_commit(checklist_path, round_no)         # druhá vrstva historie
 ```
 
@@ -31,11 +33,42 @@ Runner odmítne zápis (a kolo zopakuje / eskaluje na člověka), když:
    `[D]` nemá `dispute:`,
 3. změnilo se ID existující položky (ID jsou neměnná),
 4. ubyl řádek z `## Log` (log je append-only),
-5. `round` se nezvýšil o 1, nebo `lock` zůstal viset na dokončené položce,
+5. `round` se nezvýšil o 1, nebo `lock` zůstal viset (na doběhlém kole, na
+   položce, která už není `[~]`, nebo na neexistujícím ID),
 6. povýšený invariant nemá stopu (kolo + odkaz na důkaz).
 
 Tyto kontroly drží soubor konzistentní i když agent udělá chybu — špatné kolo se
 prostě neuloží.
+
+## Zámek kola — bere ho ten, kdo kolo pouští
+
+**Zámek si nebere agent.** Agent nepozná, že je sám: než dočte soubor a v kroku 3
+vybere úkol, uběhnou minuty, po které `lock` tvrdí `none` — a druhé kolo si v tom
+okně přečte totéž, zauditovaje totéž a sáhne po téže položce. Zámek proto bere
+**launcher**, ještě než agent naběhne; agent už čte soubor zamčený na své jméno.
+Je to týž důvod, proč launcher přiděluje i číslo kola.
+
+```
+- lock: none                                     # volno
+- lock: R11@Agent #031 Fable 5 since: <UTC>      # běží kolo (bere launcher)
+- lock: T-050@Agent #031 Fable 5 since: <UTC>    # agent ho v kroku 3 zúžil na položku
+```
+
+| Kdo pouští kolo | Čím vezme zámek |
+|---|---|
+| `runner.py` | sám, ve `loop()` před `call_agent` |
+| člověk / PM spawnující agenta ručně | `cz lock take --agent "Agent #031 Fable 5"` |
+
+Cizí **živý** zámek = kolo se nepustí (fail cheap — před voláním agenta, nula
+tokenů). Zámek **stárne** po 30 minutách (`STALE_LOCK_MINUTES`), jinak by mrtvý
+agent zabetonoval projekt; vypršelý jde přebrat. Runner ho uklidí i když kolo
+spadne. Po kole musí být `none` — jinak `validate` kolo odmítne.
+
+**Co zámek NEGARANTUJE:** není to mutex. Zámek zapsaný do souboru, který chrání,
+si nejde vzít atomicky — dva souběžní přečtou `none` a oba zapíšou. Proto „zapiš
+a ověř": po zápisu čteme zpět a kdo tam nevidí sebe, couvne. Dva se tím
+spolehlivě shodnou na jednom vítězi, ale je to **dohoda vymáhaná zápisem**, ne
+jaderný zámek. Skutečná pojistka je, že zámek vyprší.
 
 ## Výběr úkolu (deterministicky)
 

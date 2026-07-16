@@ -24,6 +24,9 @@
 - round: 0
 - next-id: T-004
 - lock: none
+<!-- Zámek kola bere TEN, KDO KOLO POUŠTÍ (runner sám; člověk přes `cz lock take
+     --agent "…"`), ne agent — ten už čte soubor zamčený na své jméno a v kroku 3
+     zámek jen zúží z kola na položku: R11@<agent> → T-050@<agent>. Po kole `none`. -->
 - domains: [software, hardware]
 <!-- volitelně: - phase: bootstrap|active|mature  (override auto-detekce; řídí kadenci rolí) -->
 
