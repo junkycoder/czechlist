@@ -334,10 +334,17 @@ _SKELETON = """<!-- lcl:v1 -->
 - next-id: T-004
 - lock: none
 
+## Konvence
+<!-- Kontrakt „jak se tu pracuje". NEOVĚŘUJE se (jako Invarianty), ale agenti ho ctí.
+     `cz sync` předvyplnil z auditu git+codebase; tým dopíše zbytek (řádky s TODO).
+     Zdroj pravdy zůstává projekt, ne tenhle soubor. -->
+{conventions}
+
 ---
 
 ## Nahlášené
-<!-- Vstup shora, NA OČÍCH. Píše jen člověk (i zvenku). 1 řádek = 1 hlášení. Řeší Údržbář. -->
+<!-- Vstup shora, NA OČÍCH. Píše člověk (i zvenku) nebo Synchronizátor (drift codebase).
+     1 řádek = 1 hlášení. Řeší Údržbář. -->
 
 ## Vyřešeno
 <!-- Údržbář sem píše, jak bylo hlášení vyřízeno a v jaké verzi. -->
@@ -390,6 +397,69 @@ def _fmt_langs(langs):
     if not langs:
         return "žádný známý zdrojový kód nerozpoznán"
     return ", ".join(f"{nm} ({n})" for nm, n in langs[:5])
+
+
+# --------- detekce konvencí projektu → předvyplní ## Konvence (read-only) ---------
+# (jméno souboru → lidský štítek). Tečkové jméno se matchuje i jako prefix (.eslintrc*).
+_CONFIG_HINTS = [(".rubocop.yml", "RuboCop"), (".rubocop_todo.yml", "RuboCop"),
+                 (".eslintrc", "ESLint"), (".prettierrc", "Prettier"),
+                 ("ruff.toml", "Ruff"), (".flake8", "Flake8"), (".pylintrc", "Pylint"),
+                 ("rustfmt.toml", "rustfmt"), (".editorconfig", "EditorConfig"),
+                 (".stylelintrc", "Stylelint"), (".golangci.yml", "golangci-lint")]
+
+
+def _git_conventions(root):
+    """Z git logu: styl commit messages (conventional?), počet autorů, tag konvence."""
+    if not os.path.isdir(os.path.join(root, ".git")):
+        return ("", 0, "")
+    try:
+        subj = subprocess.run(["git", "-C", root, "log", "-80", "--format=%s"],
+                              capture_output=True, text=True).stdout.splitlines()
+        conv = sum(1 for s in subj if re.match(r"^\w+(\([^)]*\))?!?:\s", s))
+        style = ("conventional commits (feat:/fix:/chore:)" if subj and conv >= len(subj) * 0.5
+                 else ("volný styl commit messages" if subj else ""))
+        auth = subprocess.run(["git", "-C", root, "log", "-200", "--format=%an"],
+                              capture_output=True, text=True).stdout.splitlines()
+        n_auth = len({a.strip() for a in auth if a.strip()})
+        tags = subprocess.run(["git", "-C", root, "tag", "-l"],
+                              capture_output=True, text=True).stdout.split()
+        tag_conv = ("semver tagy vX.Y.Z" if any(re.match(r"^v?\d+\.\d+\.\d+", t) for t in tags)
+                    else (f"{len(tags)} tagů" if tags else ""))
+        return (style, n_auth, tag_conv)
+    except OSError:
+        return ("", 0, "")
+
+
+def _detect_conventions(root):
+    """Předvyplní ## Konvence z git historie + config souborů. Placeholder, ne pravda."""
+    try:
+        present = set(os.listdir(root))
+    except OSError:
+        present = set()
+
+    def has(name):  # přesná shoda nebo prefix (.eslintrc → .eslintrc.json)
+        return name in present or (name.startswith(".") and any(n.startswith(name) for n in present))
+
+    lint = sorted({label for fn, label in _CONFIG_HINTS if has(fn)})
+    ci = [nm for nm, ok in (("GitHub Actions", os.path.isdir(os.path.join(root, ".github", "workflows"))),
+                            ("Gitea", os.path.isdir(os.path.join(root, ".gitea"))),
+                            ("GitLab CI", ".gitlab-ci.yml" in present)) if ok]
+    testdir = next((d for d in ("test", "tests", "spec")
+                    if os.path.isdir(os.path.join(root, d))), None)
+    style, n_auth, tags = _git_conventions(root)
+    build = "; ".join(filter(None, [
+        f"testy: {testdir}/" if testdir else "",
+        "lint: " + ", ".join(lint) if lint else "",
+        "CI: " + ", ".join(ci) if ci else ""])) or "_TODO tým_"
+    authors = ("1 autor" if n_auth == 1 else
+               f"{n_auth} autoři" if 2 <= n_auth <= 4 else
+               f"{n_auth} autorů" if n_auth else "")
+    commit = "; ".join(filter(None, [style, authors, tags])) or "_TODO tým_"
+    return ("- **Build/test/lint:** " + build + "\n"
+            "- **Commit/branch:** " + commit + " — _TODO: branch model, merge pravidla_\n"
+            "- **Review & merge:** _TODO tým_\n"
+            "- **Styl & glosář:** " + (", ".join(lint) if lint else "_TODO tým_")
+            + " — _TODO: glosář domény_")
 
 
 def _mentioned(text, name):
@@ -465,7 +535,7 @@ def cmd_sync(path, a):
         name=name, lang=a.lang, langs_line=langs_line, git=git, nfiles=f["nfiles"],
         man_desc=man_desc, man_notes=man_notes, topdirs=", ".join(f["topdirs"]) or "—",
         todo_notes=todo_notes, date=dt.date.today().isoformat(),
-        root_name=os.path.basename(root) or root)
+        root_name=os.path.basename(root) or root, conventions=_detect_conventions(root))
     errs = R.lint(text)
     if errs:  # pojistka: sync nesmí nikdy vyrobit nevalidní soubor
         print("cz: sync vygeneroval nevalidní soubor (nahlas to jako bug):")

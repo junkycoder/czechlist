@@ -27,6 +27,14 @@
 - domains: [software, hardware]
 <!-- volitelně: - phase: bootstrap|active|mature  (override auto-detekce; řídí kadenci rolí) -->
 
+## Konvence
+<!-- Kontrakt „jak se tu pracuje". NEOVĚŘUJE se (jako Invarianty), ale agenti ho ctí.
+     Vyplň ručně, nebo nech `cz sync` předvyplnit z git historie + codebase. -->
+- **Build/test/lint:** <jak se buildí, testuje, lintí>
+- **Commit/branch:** <commit styl, branch model, merge pravidla>
+- **Review & merge:** <kdo reviewuje, kdy se merguje>
+- **Styl & glosář:** <coding style, doménové pojmy>
+
 ---
 
 ## Nahlášené
