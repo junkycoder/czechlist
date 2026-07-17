@@ -10,5 +10,8 @@ __pycache__/
 demo_*_CHECKLIST.md
 demo_*_CHECKLIST.md.log
 
+# knowledge graph — generovaný výstup, ne zdroj (přegeneruje se z kódu)
+graphify-out/
+
 # OS
 .DS_Store
