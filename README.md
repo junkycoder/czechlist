@@ -113,7 +113,11 @@ python3 cz sync
 # 1c) kdykoli: co je projekt zač + jak je czechlist zapojený (read-only)
 python3 cz doctor
 
-# 1d) v cizím repu, kam ses czechlist zkopíroval: aktualizuj NÁSTROJ na novější vydání
+# 1d) před callem: stav checklistu jedním pohledem + co hoří
+#     (spory, otázky, hlášení, blokace, verify, vypršelý zámek, thrash, drift)
+python3 cz stats
+
+# 1e) v cizím repu, kam ses czechlist zkopíroval: aktualizuj NÁSTROJ na novější vydání
 #     (stáhne cz + runner.py z upstreamu; --check jen zjistí, --ref přišpendlí verzi)
 python3 cz update
 
@@ -142,7 +146,7 @@ Obě běží přes skutečný `runner.py`, takže zároveň ověřují validaci 
 
 ```
 runner.py                 model-agnostický runner (smyčka + validace + fail-fast + --check lint)
-cz                        CLI pro lidský vstup s realtime validací (vč. `cz sync`/`cz doctor`)
+cz                        CLI pro lidský vstup s realtime validací (vč. `cz sync`/`cz doctor`/`cz stats`)
 CHECKLIST.template.md      prázdná šablona k okamžitému použití
 LICENSE                    MIT
 .env.local.example         vzor pro tokeny (zkopíruj na .env.local, negituje se)

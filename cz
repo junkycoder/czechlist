@@ -11,6 +11,7 @@ Autor pro deník: přepínač --as, nebo proměnná CZ_AUTHOR
 Příklady:
   cz sync                        # audit codebase → CHECKLIST.md (na existujícím: drift report)
   cz doctor                      # info o projektu + stav integrace czechlistu
+  cz stats                       # stav checklistu jedním pohledem + co hoří (na call)
   cz update                      # aktualizuj nástroj czechlist na novější verzi z upstreamu
   cz update --check              # jen zjisti, jestli je novější (nic nezapíše)
   cz check
@@ -676,6 +677,119 @@ def cmd_doctor(path, a):
     print(f"    verdikt:  {v}")
 
 
+# --------- stats: stav checklistu jedním pohledem + co hoří na call (read-only) ---------
+def _stat_blocks(text):
+    """[(stav, id, název, celý blok), …] pro všechny položky (vč. archivovaných)."""
+    out = []
+    for block in re.split(r"(?=^\s*- \[)", text, flags=re.M):
+        m = re.match(r"^\s*- \[([ x~?!QD>\-])\]\s+`(T-\d+)`[ \t]*(.*)", block)
+        if m:
+            out.append((m.group(1), m.group(2), m.group(3).strip(), block))
+    return out
+
+
+def _field(block, field):
+    m = re.search(rf"{field}:[ \t]*(\S.*)", block)
+    return m.group(1).strip() if m else ""
+
+
+def _first_question(block):
+    """První otázka z questions: — na řádku, nebo první pod-odrážka/číslovaná."""
+    m = re.search(r"questions:[ \t]*(\S.*)", block)
+    if m:
+        return m.group(1).strip()
+    m = re.search(r"questions:[ \t]*\n\s+(?:-|\d+[.)])\s+(\S.*)", block)
+    return m.group(1).strip() if m else ""
+
+
+def _reported_lines(text):
+    """Nevyřízená hlášení z ## Nahlášené (řádky '- …' pod hlavičkou)."""
+    m = re.search(r"(?m)^##\s+Nahlášené\s*$", text)
+    if not m:
+        return []
+    rest = text[m.end():]
+    nm = re.search(r"(?m)^##\s+\S", rest)
+    body = rest[:nm.start()] if nm else rest
+    return [l.strip()[2:].strip() for l in body.splitlines() if l.strip().startswith("- ")]
+
+
+def _short(s, n=100):
+    return s if len(s) <= n else s[:n - 1] + "…"
+
+
+def cmd_stats(path, a):
+    """Stav checklistu + co hoří (potřebuje člověka NA CALL). Čistě read-only."""
+    root = os.path.dirname(os.path.abspath(path)) or "."
+    text = R.read(path)
+    blocks = _stat_blocks(text)
+    counts = {}
+    for (s, _i, _n, _b) in blocks:
+        counts[s] = counts.get(s, 0) + 1
+    total = len(blocks)
+    live = total - counts.get("-", 0)          # zrušené se do postupu nepočítají
+    done = counts.get("x", 0)
+    pct = round(100 * done / live) if live else 0
+    bar_n = 20
+    fill = round(bar_n * done / live) if live else 0
+    name = _project_name(root, None)
+    print(f"czechlist stats — „{name}\"  (kolo {R.get_round(text)}, fáze {R.project_phase(text)}, "
+          f"checklist v{meta_get(text, 'version', '?')}, nástroj v{getattr(R, '__version__', '?')})")
+    stav = ", ".join(f"{counts[s]}× {_STATE_NAME.get(s, s)}" for s in sorted(counts)) or "prázdno"
+    print(f"  položky:  {total} ({stav})")
+    print(f"  postup:   [{'█' * fill}{'░' * (bar_n - fill)}] {done}/{live} hotovo ({pct} %), "
+          f"otevřených {len(R.open_items(text))}")
+    front = R.actionable_frontier(text)
+    if front:
+        line = (f"  fronta:   splnitelných hned {len(front)}"
+                f" ({', '.join(front[:6])}{', …' if len(front) > 6 else ''})")
+        par = [i for i in front if i in R.marked_parallel(text)]
+        if par:
+            line += f", z toho parallel-with: {len(par)}"
+        print(line)
+        print(f"            další na řadě: {R.next_actionable(text)}")
+    else:
+        print("  fronta:   žádný splnitelný [ ] úkol — hotovo, nebo vše čeká na člověka")
+    h = R.lock_holder(text)
+    if h:
+        print(f"  zámek:    {h[0]}@{h[1]}" + (f" since: {h[2]}" if h[2] else "")
+              + (" (VYPRŠELÝ)" if R.lock_is_stale(h) else " — kolo právě běží"))
+
+    # 🔥 co hoří — seřazené podle naléhavosti (rozbitý soubor > spor > otázka >
+    # hlášení > blokace > verify > vypršelý zámek > thrash > drift)
+    fires = []
+    for e in R.lint(text):
+        fires.append(f"✘ check: {e}")
+    for (s, i, n, b) in blocks:
+        if s == "D":
+            fires.append(f"[D] {i} {n} — spor: {_field(b, 'dispute') or '—'}")
+    for (s, i, n, b) in blocks:
+        if s == "Q":
+            fires.append(f"[Q] {i} {n} — otázka: {_first_question(b) or '—'}")
+    for r in _reported_lines(text):
+        fires.append(f"nahlášené: {r}")
+    for (s, i, n, b) in blocks:
+        if s == "!":
+            fires.append(f"[!] {i} {n} — blocker: {_field(b, 'blocker') or '—'}")
+    for (s, i, n, b) in blocks:
+        if s == "?":
+            fires.append(f"[?] {i} {n} — ověř člověkem: {_field(b, 'verify') or '—'}")
+    if h and R.lock_is_stale(h):
+        fires.append(f"zámek {h[0]}@{h[1]} VYPRŠEL — uvolni: cz lock release --agent \"{h[1]}\"")
+    for i, n_re in sorted(R.reopen_counts(R.read_log(path)).items()):
+        if n_re > 2:
+            fires.append(f"thrash: {i} reopenutý {n_re}× — potřebuje rozhodnutí člověka")
+    n_since = _git_since_lcl(root)
+    if n_since:
+        fires.append(f"drift: {n_since} commitů od posledního lcl kola — mrkni na cz sync")
+
+    if fires:
+        print(f"  🔥 hoří ({len(fires)}):")
+        for f_ in fires:
+            print(f"    - {_short(f_)}")
+    else:
+        print("  ✔ nic nehoří — žádný spor, otázka, blokace ani hlášení. Smyčka může běžet.")
+
+
 # --------- update: aktualizuj NÁSTROJ czechlist (cz + runner.py) z upstreamu ---------
 # Pointa: v cizím repu (kam se czechlist jen zkopíroval) stáhne novější vydání a
 # přepíše lokální kopie nástroje. NEsahá na CHECKLIST.md ani na kód projektu — jen na sebe.
@@ -805,6 +919,7 @@ def main():
     s = sub.add_parser("sync", aliases=["init"]); s.add_argument("--name")
     s.add_argument("--lang", default="cs"); s.add_argument("--force", action="store_true")
     sub.add_parser("doctor")
+    sub.add_parser("stats", help="stav checklistu + co hoří na call (read-only)")
     s = sub.add_parser("update")
     s.add_argument("--repo", help=f"upstream owner/repo (výchozí {CZ_REPO})")
     s.add_argument("--ref", help="přišpendli konkrétní tag/větev/commit (přeskočí porovnání verzí)")
@@ -818,7 +933,7 @@ def main():
      "block": cmd_block, "ask": cmd_ask, "dispute": cmd_dispute, "split": cmd_split,
      "report": cmd_report, "resolve": cmd_resolve, "diary": cmd_diary,
      "lock": cmd_lock, "sync": cmd_sync, "init": cmd_sync, "doctor": cmd_doctor,
-     "update": cmd_update}[a.cmd](a.file, a)
+     "stats": cmd_stats, "update": cmd_update}[a.cmd](a.file, a)
 
 
 if __name__ == "__main__":
