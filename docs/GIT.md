@@ -9,8 +9,8 @@ konvence, které už znají.
 1. **Issue → úkol.** Člověk založí Issue, kde je zvyklý. Promítne se do
    `## Nahlášené` nebo rovnou do položky, s odkazem na Issue.
 2. **Přímá editace** `CHECKLIST.md`.
-3. **Pull Request** na soubor — CI (`runner.py --check`) ho testuje proti formátu
-   a konvencím; PR neprojde, dokud validace nesedí.
+3. **Push do trunku** — CI (`runner.py --check`) běží **na push** (Actions), ne jako
+   PR-gate; kdo edituje ručně, ověří lokálně `cz check` ještě před pushnutím.
 4. **CLI `cz`** — realtime validace při editaci (viz README).
 
 Actions pouští validaci; Artifacts mohou nést důkazy (buildy, reporty) odkazované
@@ -22,17 +22,34 @@ Přes `gh` (GitHub CLI), vlastní API, nebo MCP konektor. **Tokeny** si dej do
 `.env.local` (v `.gitignore`, nikdy do commitu — sedí na invariant „žádný secret
 v gitu"). Vzor je v `.env.local.example`.
 
-## Lineární historie — pravidlo
+## Trunk-based, žádné PR
 
-Žádné „koleje" (merge commity), žádné souběžné větve nad jedním souborem.
-Používá se **rebase, squash, fast-forward** — jeden přímý proud commitů. Ladí to
-se smyčkou, která je taky lineární: jedno kolo za druhým.
+**Jeden trunk (`main`), žádné PR.** Vývoj je trunk-based: krátké změny se integrují
+**rovnou do trunku**, žádné dlouhé feature větve, žádné „koleje" (merge commity).
+Jeden přímý proud commitů — ladí to se smyčkou, která je taky lineární: jedno kolo
+za druhým, každé commitne a pushne.
 
 ```bash
 git config pull.rebase true          # vždy rebase, ne merge
 git config merge.ff only             # jen fast-forward
-# PR mergovat přes „Rebase and merge" nebo „Squash and merge", NE „Create a merge commit"
 ```
+
+Validace neběží jako PR-gate, ale **na push** (Actions `runner.py --check`) a lokálně
+(`cz check` před commitem). Kdo pushne rozbitý soubor, dozví se to hned — ne až v PR.
+
+### Paralelní proudy: izolovaný workspace, ne větev
+
+Když Paralelizér označí souběžné úkoly (`parallel-with:`, SPEC §5.9) a lead pustí N
+proudů, **nezakládají se PR ani dlouhé větve**. Každý proud běží v **izolovaném
+workspace** (git worktree) — vlastní pracovní adresář, aby si proudy nešahaly na
+neverzované soubory, běhové artefakty ani lokální DB (viz `design/DB.md`). Hotový proud
+se **fast-forwardem** slije do trunku (čísla kol rozdává lead z jednoho místa, per-item
+zámky drží proudy od sebe — SPEC §7). Trunk zůstává jeden; izolace je jen v pracovním
+prostoru, ne v historii.
+
+**Co do gitu nepatří** (izolace workspace): lokální DB (odvozený cache, rebuildovatelný
+— `design/DB.md`), běhové artefakty, `.env.local`, neverzovaný experimentální kód.
+Všechno v `.gitignore`; trunk nese jen zdroj pravdy (`CHECKLIST.md` + `.log` + kód).
 
 ## Sidecar log
 
