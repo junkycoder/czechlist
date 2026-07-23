@@ -555,6 +555,49 @@ PHASE_CADENCE = {
 ROLE_PRIORITY = ("udrzbar", "synchronizator", "cistic", "radic", "paralelizer")
 
 
+# --------------------------------------------------------------------------- #
+#  Model-tier politika — KTERÝ model na kterou roli (doporučení, ne příkaz)
+#
+#  Runner je model-agnostický: `call_agent` je jediný bod závislý na modelu, takže
+#  runner model NEPŘEPÍNÁ — jen DOPORUČÍ tier. Routování je věc leada (launcheru):
+#  lead je líný (drahý model drží, jen když s ním owner mluví), ale kolo pustí na
+#  tom, co runner doporučí. Filozofie: nejdražší mozek jen tam, kde je fakt potřeba;
+#  bulk grunt práce levně; kde je čas (noční běh), šetři ještě víc (`economy`).
+#
+#  Tier je stabilní abstrakce; mapa tier→model je JEDINÝ knob — přeřaď modely tady
+#  a logika se nemění (kdybys řadil Fable nad Opus, přehodíš dva řádky). Identita
+#  agenta stejně nese reálný model (§3.7), takže co levný model utáhl a co ne je
+#  vidět v historii — a podle toho jde politiku ladit.
+# --------------------------------------------------------------------------- #
+MODEL_TIER = {
+    "top":    "Opus 4.8",    # lead + epic — nejvíc kapacity, vyvolává se vzácně
+    "strong": "Fable 5",     # speciální (údržbové) role — chytré, ale efektivní/rychlé
+    "base":   "Sonnet 5",    # běžné kolo (Stavitel) — výchozí dělník
+    "cheap":  "Haiku 4.5",   # úsporný fallback pro noční/bezobslužné běhy
+}
+# role → tier. Stavitel je `base` (v úsporném režimu klesá na `cheap`); údržbové
+# role jsou `strong` — je jich málo a chceš je ostré, tak se NEekonomizují. Lead a
+# úkoly typu `epic` řeší launcher zvlášť (tier `top`) — nejsou to kola runneru.
+ROLE_TIER = {
+    "stavitel":       "base",
+    "cistic":         "strong",
+    "radic":          "strong",
+    "synchronizator": "strong",
+    "udrzbar":        "strong",
+    "paralelizer":    "strong",
+}
+
+
+def model_for_role(role: str, economy: bool = False) -> str:
+    """Doporučený model pro roli. `economy=True` (noční / bezobslužný běh, kde je
+    čas a záleží na tokenech) srazí jen běžné kolo o tier níž (base→cheap); údržbové
+    role zůstávají `strong` (jsou vzácné, chceš je ostré). Lead/epic řeší launcher."""
+    tier = ROLE_TIER.get(role, "base")
+    if economy and tier == "base":
+        tier = "cheap"
+    return MODEL_TIER[tier]
+
+
 def project_phase(text: str) -> str:
     """Fáze projektu — řídí hustotu údržbových rolí. Meta `- phase:` má přednost."""
     m = re.search(r"(?m)^- phase:\s*(bootstrap|active|mature)\b", text)
@@ -787,7 +830,8 @@ def agent_cmd(cmd: str):
 #  Smyčka
 # --------------------------------------------------------------------------- #
 def loop(path: str, call_agent, max_rounds: int, guard: "LoopGuard | None" = None,
-         consolidate_every: int = 0, phase_override: str | None = None) -> None:
+         consolidate_every: int = 0, phase_override: str | None = None,
+         economy: bool = False) -> None:
     guard = guard or LoopGuard()
     root = os.path.dirname(os.path.abspath(path)) or "."
     for i in range(max_rounds):
@@ -837,7 +881,8 @@ def loop(path: str, call_agent, max_rounds: int, guard: "LoopGuard | None" = Non
 
         append_log(path, get_round(new_text), agent_name, text, new_text)  # sidecar log
         git_commit(path, get_round(new_text))
-        print(f"✔ Kolo {get_round(new_text)} zapsáno ({agent_name}, role {role}, fáze {phase}).")
+        print(f"✔ Kolo {get_round(new_text)} zapsáno ({agent_name}, role {role}, "
+              f"fáze {phase}, doporučený model {model_for_role(role, economy)}).")
     print(f"⛔ rozpočet: dosažen limit {max_rounds} kol.")
 
 
@@ -857,6 +902,9 @@ def main() -> None:
                    help="override kadence Čističe: každých N kol (0 = dle fáze / dozrálý podstrom)")
     p.add_argument("--phase", choices=["auto", "bootstrap", "active", "mature"], default="auto",
                    help="fáze projektu (auto = odvodí z round+položek; řídí kadenci rolí)")
+    p.add_argument("--economy", action="store_true",
+                   help="úsporný režim (noční/bezobslužný běh): sráží běžné kolo o tier "
+                        "níž (Stavitel base→cheap); údržbové role a lead/epic beze změny")
     p.add_argument("--check", action="store_true",
                    help="jen statická validace souboru (pro CI/PR); nic nespouští")
     a = p.parse_args()
@@ -882,7 +930,7 @@ def main() -> None:
     guard = LoopGuard(stall=a.stall, max_reopens=a.max_reopens,
                       qd_patience=a.qd_patience)
     loop(a.checklist, backend, a.rounds, guard, consolidate_every=a.consolidate_every,
-         phase_override=None if a.phase == "auto" else a.phase)
+         phase_override=None if a.phase == "auto" else a.phase, economy=a.economy)
 
 
 if __name__ == "__main__":
