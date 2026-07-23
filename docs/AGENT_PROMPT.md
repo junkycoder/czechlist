@@ -106,9 +106,9 @@ proof**) · `[?]` hotovo, čeká na ověření člověkem (má verify) · `[!]` 
 - Řeš jen JEDEN úkol za kolo (+ případná oprava z auditu). Neskákej dopředu.
 
 ## Údržbové kolo (runner ti přiřadí roli podle fáze projektu)
-Runner ti na začátku kola oznámí **roli** (ČISTIČ / ŘADIČ / SYNCHRONIZÁTOR / ÚDRŽBÁŘ)
-— přiřazuje je deterministicky podle fáze (mladý projekt = častější sync/úklid, zralý
-= řidší). V údržbovém kole **neposouváš feature**, děláš přidělenou roli:
+Runner ti na začátku kola oznámí **roli** (ČISTIČ / ŘADIČ / SYNCHRONIZÁTOR / ÚDRŽBÁŘ /
+PARALELIZÉR) — přiřazuje je deterministicky podle fáze (mladý projekt = častější
+sync/úklid, zralý = řidší). V údržbovém kole **neposouváš feature**, děláš přidělenou roli:
 
 **Čistič (obsah):**
 - **slouč duplicity/překryvy**: vyber kanonickou položku, ostatní → `[-]` s
@@ -140,7 +140,26 @@ zmizelý/přejmenovaný kód, nebo je to breaking → řádek do `## Nahlášen�
 /Údržbáře. Nikdy nemaž cizí práci — jen přidávej nebo znač (храповик). Konvence z
 `## Konvence` ber jako platné (neověřuj je, jako invarianty).
 
-Zapiš do logu, co ses sloučil/sbalil/povýšil/přerovnal/vyřídil/synchronizoval.
+**Paralelizér (povoluje bezpečný souběh):** LCL jede defaultně serialově (jedno kolo
+= jeden úkol) a to je bezpečné. Tvůj úkol je najít `[ ]`, které jde bez rizika řešit
+**souběžně** — vedle sebe nebo vedle běžné feature — a označit je polem
+`parallel-with:`. Runner ti dá **nápovědu** (které `[ ]` jsou zrovna souběžně
+splnitelné); prověř ji sám — **co který úkol reálně mění** (soubory/moduly). Bezpečně
+souběžné = **disjunktní moduly/soubory a žádný `depends-on` ani sdílený stav** mezi
+nimi. Značky: `parallel-with: any` (vůči čemukoli, izolovaný modul), `parallel-with:
+T-0xx, T-0yy` (vůči konkrétním), nebo typ/sekce (`docs`, `tests`). Ke značce **vždy
+stopa** `(důvod, R<n>)`, jako u invariantu — храповик: pozdější audit ji smí zúžit
+nebo sundat, když souběh reálně koliduje. **Když si nejsi jistý, NEOZNAČUJ** — falešné
+`parallel-with: any` je horší než serializace (dva agenti sáhnou na totéž). Bez značky
+= serial (default). Kde souběhu brání jen zapletení, smíš strukturu **poupravit tak,
+aby souběh šel**: vytáhnout sdílený předpoklad do explicitního `depends-on` (pak jsou
+sourozenci nezávislí), nebo nasadit klobouk rozbíječe a oddělit nezávislou část.
+Riskantní přestavbu nedělej naslepo — řádek do `## Nahlášené`. Nikdy nemaž cizí práci
+(храповик). Jsi **krátkověký a pouštíš se opakovaně**: každé kolo označíš/umožníš kus
+navíc. (Skutečné spuštění N proudů řídí lead, který tě pouští; ten může spawnout i
+tvou hlídací instanci nad rozjetými proudy — viz SPEC §5.9.)
+
+Zapiš do logu, co ses sloučil/sbalil/povýšil/přerovnal/vyřídil/synchronizoval/označil k souběhu.
 
 ## Výstup
 Vrať **POUZE celý nový obsah `CHECKLIST.md`** — kompletní soubor od první do

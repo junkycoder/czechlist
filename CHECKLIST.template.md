@@ -12,9 +12,11 @@
   Údržbové role (runner je přiřazuje kolům dle fáze projektu, deterministicky):
     rozbíječ (rozbije moc velký úkol na [>] + děti) · čistič (slučuje/maže/sbaluje
     podstromy do ## Archiv) · řadič (přerovnává pořadí = prioritu; volitelně prio: P0/P1/P2)
-    · synchronizátor (drží checklist v souladu s codebase) · údržbář (přejímá ## Nahlášené).
+    · synchronizátor (drží checklist v souladu s codebase) · údržbář (přejímá ## Nahlášené)
+    · paralelizér (označí, co smí běžet souběžně: parallel-with: any|T-0xx|typ; se stopou).
   Audit s nálezem: odškrtni, vezmi úkol za svůj, oprav a ukaž jak má být.
   notes: = předání kontextu dalšímu agentovi (co jsem zjistil / na co pozor).
+  parallel-with: = vůči čemu smí položka běžet souběžně (bez pole = serial, default).
   Invarianty v hlavičce sekce se NEOVĚŘUJÍ — berou se jako platné.
 -->
 

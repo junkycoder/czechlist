@@ -66,10 +66,13 @@ hotovo.
   a už se neověřují.
 - **Blbuvzdornost** — místo předstíraného splnění vadného zadání agent zvedne
   `[Q]` (otázka) nebo `[D]` (spor). Zákaz blbé poslušnosti.
-- **Čtyři údržbové role** — **rozbíječ** rozbije moc velký úkol (`[>]` + děti),
+- **Šest údržbových rolí** — **rozbíječ** rozbije moc velký úkol (`[>]` + děti),
   **čistič** slučuje/maže/sbaluje hotové podstromy, **řadič** přerovnává pořadí =
-  prioritu, **údržbář** srovná časový posun a přejme hlášení (lead pod člověkem).
-  Uzavření umbrelly vyžaduje integrační důkaz (celek se ověřuje jako celek).
+  prioritu, **synchronizátor** drží checklist v souladu s codebase, **údržbář** srovná
+  časový posun a přejme hlášení (lead pod člověkem), **paralelizér** označí, co smí
+  běžet souběžně (`parallel-with:`), a hlídá rozjeté proudy. Runner je přiřazuje
+  kolům deterministicky dle fáze. Uzavření umbrelly vyžaduje integrační důkaz
+  (celek se ověřuje jako celek).
 - **Vstup shora / výstup dole** — `## Nahlášené` (feedback/bug/idea, jen člověk,
   i zvenku, na očích) + `## Vyřešeno` (Údržbář: řešení + verze) nahoře; lidský
   `## Deník` (`Autor: text`, historie nedotknutelná) úplně dole.

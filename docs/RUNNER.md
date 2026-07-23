@@ -92,12 +92,17 @@ předpověditelný a natahuje/zkracuje se podle **fáze projektu**:
 - **Čistič / Řadič** — periodická údržba obsahu / pořadí (konsolidace, §5.4–5.5).
 - **Synchronizátor** — periodicky drží checklist v souladu s codebase (§5.7).
 - **Údržbář** — eventově: když je něco v `## Nahlášené` nebo po velkém časovém skoku.
+- **Paralelizér** — periodicky značí `[ ]`, které smějí běžet souběžně (`parallel-with:`,
+  §5.9). Spustí se jen, **když je co paralelizovat** (≥2 souběžně splnitelné položky,
+  aspoň jedna neoznačená); jinak roli přeskočí a kolo dělá Stavitel.
 
 Fáze (`bootstrap` / `active` / `mature`) se odvodí z `round`, počtu položek a poměru
 hotových; každá má vlastní kadenci (mladý projekt = častější sync/úklid, zralý = řidší).
 Přepíšeš ji `--phase`, nebo polem `- phase:` v Meta. `--consolidate-every N` je override
 kadence Čističe. Eventové role (Údržbář, Čistič nad dozrálou umbrellou) přebíjejí rozvrh.
-Runner sám zůstává hloupý: vloží roli do promptu (viz `build_prompt`), práci dělá agent.
+**Paralelizér je výjimka z kadenčního vzorce:** nejhustší je v `active` (ne v bootstrapu),
+protože paralelizace se řídí šířkou frontier — ta je nejširší v aktivní fázi. Runner sám
+zůstává hloupý: vloží roli do promptu (viz `build_prompt`), práci dělá agent.
 
 ## Konec smyčky — fail fast, fail cheap
 

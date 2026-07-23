@@ -81,10 +81,48 @@ umbrella = ("## Meta\n- round: 5\n\n## Sekce A\n- [>] `T-1` velký\n  - split-in
             "- [x] `T-2` část\n  - parent: T-1\n  - proof: hotovo\n\n## Deník\n")
 eq("dozrálá umbrella → cistic", R.role_for_round(umbrella, 5), "cistic")
 
+# ---- Paralelizér: rozvrh + gate „je co paralelizovat" (šířka fronty) ----
+# (active: sync á8, cistic á5, radic á7, paralelizer á4 — nejhustší v active)
+cad_a = R.PHASE_CADENCE["active"]
+
+wide = doc(round_=8, items=6, done=0)          # 6 souběžně splnitelných [ ], nic neoznačeno
+eq("frontier šířka", len(R.actionable_frontier(wide)), 6)
+eq("worth_it na široké", R.parallel_worth_it(wide), True)
+eq("active k4 wide → paralelizer", R.role_for_round(wide, 4, "active", cad_a), "paralelizer")
+
+# gate: jediná splnitelná položka se nemá s čím míjet → role se přeskočí, kolo dělá Stavitel
+narrow = doc(round_=8, items=1, done=0)
+eq("worth_it na úzké", R.parallel_worth_it(narrow), False)
+eq("active k4 narrow → stavitel", R.role_for_round(narrow, 4, "active", cad_a), "stavitel")
+
+# gate: když je celá fronta už označená, není co dělat → Stavitel
+marked = ("## Meta\n- round: 8\n- next-id: T-099\n\n## Sekce A\n"
+          "- [ ] `T-001` a\n  - parallel-with: any (izolovaný, R8)\n  - proof:\n"
+          "- [ ] `T-002` b\n  - parallel-with: T-001 (R8)\n  - proof:\n\n## Deník\n")
+eq("marked_parallel čte neprázdné pole", R.marked_parallel(marked), {"T-001", "T-002"})
+eq("prázdná fronta když vše označené", R.parallel_frontier(marked), [])
+eq("active k4 marked → stavitel", R.role_for_round(marked, 4, "active", cad_a), "stavitel")
+
+# napříč koly: úzká fronta NIKDY nespustí Paralelizéra; široká ho v active aspoň jednou dá
+if any(R.role_for_round(narrow, k, "active", cad_a) == "paralelizer" for k in range(1, 25)):
+    fails.append("úzká fronta přesto spustila Paralelizéra")
+if not any(R.role_for_round(wide, k, "active", cad_a) == "paralelizer" for k in range(1, 25)):
+    fails.append("široká fronta v active nikdy nespustila Paralelizéra")
+
+# priorita: při kolizi kadence Paralelizér (poslední) NEPŘEBIJE důležitější roli
+# k20 v active = násobek 5 (cistic) i 4 (paralelizer) → musí vyhrát cistic
+eq("kolize k20 → cistic (ne paralelizer)", R.role_for_round(wide, 20, "active", cad_a), "cistic")
+
+# nápověda runneru: neprázdná na široké frontě, prázdná na úzké
+if not R.parallel_hint(wide):
+    fails.append("parallel_hint je prázdná na široké frontě")
+eq("parallel_hint prázdná na úzké frontě", R.parallel_hint(narrow), "")
+
 
 if fails:
     print(f"✘ test_role_schedule: {len(fails)} selhání:")
     for f in fails:
         print(f"   - {f}")
     sys.exit(1)
-print("✔ test_role_schedule: OK (fáze, deterministický vzorec, hustota dle fáze, eventové role)")
+print("✔ test_role_schedule: OK (fáze, deterministický vzorec, hustota dle fáze, "
+      "eventové role, Paralelizér: rozvrh + gate + priorita)")
