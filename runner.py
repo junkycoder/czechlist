@@ -289,6 +289,15 @@ def next_actionable(text: str) -> str | None:
     return None
 
 
+def actionable_frontier(text: str) -> list[str]:
+    """VŠECHNY [ ] se splněnými depends-on (ne jen první jako next_actionable).
+    Šířka fronty = kolik úkolů by teoreticky šlo posouvat souběžně. Runner sám
+    z toho nic nespouští — je to podklad pro Paralelizéra (viz níže)."""
+    done = done_ids(text)
+    return [i for (s, i, deps) in parse_items(text)
+            if s == " " and all(d in done for d in deps)]
+
+
 def state_signature(text: str) -> frozenset:
     """Otisk stavů všech položek (bez logu). Když se mezi koly nezmění = stagnace."""
     return frozenset((i, s) for (s, i, _) in parse_items(text))
@@ -528,17 +537,22 @@ def validate(before: str, after: str) -> list[str]:
 #  Role a fázový rozvrh — runner přiřazuje roli kola DETERMINISTICKY
 #  (žádná náhoda; vzorec je předpověditelný). Kadence se mění s fází projektu.
 # --------------------------------------------------------------------------- #
-ROLES = ("stavitel", "cistic", "radic", "synchronizator", "udrzbar")
+ROLES = ("stavitel", "cistic", "radic", "synchronizator", "udrzbar", "paralelizer")
 
 # kadence periodických rolí podle fáze: {fáze: {role: každých N kol}}
-# mladý projekt = častější sync/úklid; zralý = řidší (frontier se mění pomaleji)
+# mladý projekt = častější sync/úklid; zralý = řidší (frontier se mění pomaleji).
+# Paralelizér je záměrná VÝJIMKA z toho vzorce: nejhustší v `active`, ne v
+# bootstrapu — paralelizace se řídí ŠÍŘKOU fronty, ne mládím projektu. V bootstrapu
+# je položek málo (není co míjet), ve zralém je fronta úzká; v aktivní fázi je
+# nejširší, takže je co paralelizovat.
 PHASE_CADENCE = {
-    "bootstrap": {"synchronizator": 4, "cistic": 3, "radic": 6},
-    "active":    {"synchronizator": 8, "cistic": 5, "radic": 7},
-    "mature":    {"synchronizator": 12, "cistic": 8, "radic": 10},
+    "bootstrap": {"synchronizator": 4, "cistic": 3, "radic": 6, "paralelizer": 9},
+    "active":    {"synchronizator": 8, "cistic": 5, "radic": 7, "paralelizer": 4},
+    "mature":    {"synchronizator": 12, "cistic": 8, "radic": 10, "paralelizer": 9},
 }
-# priorita při kolizi kadence (jedno kolo = jedna role); Stavitel je default
-ROLE_PRIORITY = ("udrzbar", "synchronizator", "cistic", "radic")
+# priorita při kolizi kadence (jedno kolo = jedna role); Stavitel je default.
+# Paralelizér je poslední: jen plánuje/značí, nikdy neukradne kolo důležitější roli.
+ROLE_PRIORITY = ("udrzbar", "synchronizator", "cistic", "radic", "paralelizer")
 
 
 def project_phase(text: str) -> str:
@@ -567,6 +581,57 @@ def reported_open(text: str) -> bool:
     return any(l.strip().startswith("- ") for l in body.splitlines())
 
 
+# --------------------------------------------------------------------------- #
+#  Paralelizér — najde a označí souběžně spustitelné úkoly (pole `parallel-with:`)
+#
+#  LCL jede DEFAULTNĚ serialově (jedno kolo = jeden úkol) a to je bezpečné: zámek
+#  kola serializuje. Některé [ ] jsou ale prokazatelně nezávislé (disjunktní
+#  moduly/soubory, žádný depends-on ani sdílený stav) a smějí běžet vedle sebe.
+#  Paralelizér je NAJDE a OZNAČÍ; skutečné souběžné spouštění N proudů je věc
+#  launcheru/leada (viz SPEC §7) — runner sám zůstává jednoproudý. Značka nese
+#  stopu (důvod + R<n>) jako povýšený invariant a храповик ji smí zúžit/sundat.
+# --------------------------------------------------------------------------- #
+PARALLEL_RE = re.compile(r"parallel-with:[ \t]*(\S.*)")  # nutně NEPRÁZDNÁ hodnota
+
+
+def marked_parallel(text: str) -> set[str]:
+    """ID položek, které už nesou neprázdný `parallel-with:` (označil je Paralelizér)."""
+    out: set[str] = set()
+    for block in re.split(r"(?=^\s*- \[)", text, flags=re.M):
+        m = re.match(r"^\s*- \[[ x~?!QD>\-]\]\s+`(T-\d+)`", block)
+        if m and PARALLEL_RE.search(block):
+            out.add(m.group(1))
+    return out
+
+
+def parallel_frontier(text: str) -> list[str]:
+    """Souběžně splnitelné [ ], které Paralelizér ZATÍM neoznačil. Prázdné = nic
+    k práci: jediná splnitelná položka se nemá s čím míjet, serializace je správná."""
+    front = actionable_frontier(text)
+    if len(front) < 2:
+        return []
+    marked = marked_parallel(text)
+    return [i for i in front if i not in marked]
+
+
+def parallel_worth_it(text: str) -> bool:
+    """Má vůbec smysl pouštět Paralelizéra? ≥2 souběžně splnitelné [ ] a aspoň
+    jedna ještě neoznačená. Když ne, role se přeskočí a kolo dělá Stavitel."""
+    return bool(parallel_frontier(text))
+
+
+def parallel_hint(text: str) -> str:
+    """Lehká nápověda pro Paralelizéra: které [ ] jsou zrovna souběžně splnitelné
+    a ještě neoznačené. NENÍ rozhodnutí — disjunktnost (moduly/soubory/stav) si
+    agent prověří sám, přesně jako Synchronizátor prověřuje svou nápovědu."""
+    front = parallel_frontier(text)
+    if len(front) < 2:
+        return ""
+    return ("souběžně splnitelné a zatím neoznačené [ ]: " + ", ".join(front)
+            + " — prověř, které jsou vzájemně nezávislé (disjunktní moduly/soubory, "
+              "žádný depends-on ani sdílený stav mezi nimi)")
+
+
 def role_for_round(text: str, round_no: int, phase: str | None = None,
                    cadence: dict | None = None) -> str:
     """Deterministicky vybere roli pro kolo. Eventové role přebíjejí rozvrh."""
@@ -581,6 +646,8 @@ def role_for_round(text: str, round_no: int, phase: str | None = None,
     for role in ROLE_PRIORITY:
         n = cad.get(role)
         if n and round_no % n == 0:
+            if role == "paralelizer" and not parallel_worth_it(text):
+                continue           # úzká fronta / vše označené → nech běžet Stavitele
             return role
     return "stavitel"
 
@@ -639,6 +706,22 @@ _ROLE_MODE = {
                 "hlášení z ## Nahlášené (oprav rovnou, nebo rozbij na položky s notes: a prio:), "
                 "po vyřízení přesuň shrnutí do ## Vyřešeno s version. Do ## Deníku reflektuj "
                 "rozpor mezi původním plánem a realitou."),
+    "paralelizer": (">>> PARALELIZAČNÍ KOLO <<< Neposouvej feature, NEMĚŇ stavy ani cizí "
+                    "obsah. LCL jede defaultně serialově a to je bezpečné; ty najdi [ ] úkoly, "
+                    "které jde bez rizika řešit SOUBĚŽNĚ (vedle sebe nebo vedle běžné feature), "
+                    "a označ je polem `parallel-with:`. {hint}Bezpečně souběžné = disjunktní "
+                    "moduly/soubory a žádný depends-on ani sdílený stav mezi nimi; disjunktnost "
+                    "prověř sám (co který úkol reálně mění). Značky: `any` (vůči čemukoli, "
+                    "izolovaný modul), `T-0xx, T-0yy` (vůči konkrétním), nebo typ/sekce "
+                    "(`docs`, `tests`). Ke značce VŽDY stopa `(důvod, R<n>)` jako u invariantu "
+                    "— храповик, pozdější audit ji smí zúžit nebo sundat, když souběh reálně "
+                    "koliduje. KDYŽ SI NEJSI JISTÝ, NEOZNAČUJ: falešné `parallel-with: any` je "
+                    "horší než serializace (dva agenti sáhnou na totéž). Kde souběhu brání jen "
+                    "zapletení, smíš strukturu POUPRAVIT tak, aby souběh šel: vytáhnout sdílený "
+                    "předpoklad do explicitního depends-on (pak jsou sourozenci nezávislí), nebo "
+                    "klobouk rozbíječe a oddělit nezávislou část. Riskantní přestavbu nedělej "
+                    "naslepo — řádek do ## Nahlášené. Nemaž cizí práci. Zapiš do deníku, cos "
+                    "označil/umožnil."),
 }
 
 
@@ -658,6 +741,9 @@ def build_prompt(text: str, agent_name: str, role: str = "stavitel",
         brief = brief.format(closable=", ".join(closable_umbrellas(text)) or "žádný zrovna")
     elif role == "synchronizator":
         h = codebase_hint(root, text)
+        brief = brief.format(hint=(f"Nápověda runneru: {h}. " if h else ""))
+    elif role == "paralelizer":
+        h = parallel_hint(text)
         brief = brief.format(hint=(f"Nápověda runneru: {h}. " if h else ""))
     mode = f"\n{brief}\n" if brief else ""
     return (

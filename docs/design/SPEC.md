@@ -115,6 +115,7 @@ Pole:
 | `split-into:` | agent při rozpadu | ID dětí, na které se položka rozpadla (jen u `[>]`) |
 | `related:` | kdokoli | měkké odkazy na příbuzné položky (nezávislost, jen kontext) |
 | `prio:` | řadič / člověk | volitelná priorita `P0`/`P1`/`P2` (default P2), pomůcka pro řadiče (viz §5.5) |
+| `parallel-with:` | paralelizér | vůči čemu smí položka běžet **souběžně**: `any` / `T-0xx` / typ/sekce. Bez pole = serial (default). Nese stopu `(důvod, R<n>)` (viz §5.9) |
 
 ### 3.4 Log — sidecar, mimo checklist
 
@@ -495,7 +496,7 @@ co konkrétně čeká na člověka.
 
 ## 5.4 Údržbové role: rozbíječ ↕ čistič, řadič, synchronizátor, údržbář
 
-Úkoly nemají pevnou velikost, tak strom dýchá. O jeho tvar a zdraví se stará **pět
+Úkoly nemají pevnou velikost, tak strom dýchá. O jeho tvar a zdraví se stará **šest
 údržbových rolí** — runner je přiřazuje kolům deterministicky podle fáze projektu
 (§5.7), místo posouvání feature:
 
@@ -506,10 +507,12 @@ co konkrétně čeká na člověka.
 - **Synchronizátor** — periodicky srovnává checklist se skutečnou codebase (§5.7).
 - **Údržbář** — naskočí po čase, srovná posun v čase i kontextu, přejímá hlášení
   z `## Nahlášené` a je lead pod člověkem (§5.6).
+- **Paralelizér** — najde a označí `[ ]`, které smějí běžet **souběžně**, a hlídá
+  rozjeté souběžné proudy (§5.9). Protipól serializace: kde je linearita zbytečná, ji povolí.
 
 Rozbíječ a čistič jsou protisíly (jeden rozšiřuje, druhý smršťuje); řadič drží
-pořadí; údržbář drží soulad s realitou a lidským vstupem. Dohromady dělají i
-nekonečný strom podúkolů zvládnutelným.
+pořadí; údržbář drží soulad s realitou a lidským vstupem; paralelizér povoluje
+souběh tam, kde je bezpečný. Dohromady dělají i nekonečný strom podúkolů zvládnutelným.
 
 ### Rozbíječ — rozpad velkého úkolu (`[>]`)
 
@@ -723,6 +726,100 @@ zahodil celou úsporu a je zpátky u 218 kB promptu. Načítej **líně a adresn
 
 ---
 
+## 5.9 Paralelizér — najde, co smí běžet vedle sebe
+
+LCL jede **defaultně serialově**: jedno kolo = jeden úkol, feature po feature, a
+zámek kola to vynucuje (§7). Je to bezpečné a je to dobře — je vždy jasně první
+nehotová položka a nikdo si nesahá do rozdělané práce. Jenže serializace je **strop**,
+ne ctnost: některé `[ ]` jsou prokazatelně nezávislé (disjunktní moduly/soubory,
+žádný `depends-on` ani sdílený stav) a čekat s nimi ve frontě je jen ztráta času.
+
+**Paralelizér** je role, která tenhle strop uvolní tam, kde je zbytečný. Nedělá
+feature — **hledá a značí** položky, které smějí běžet **souběžně**, aby launcher
+mohl bezpečně pustit víc proudů naráz. Je to plánovací protipól serializace, jako je
+řadič protipól náhodného pořadí.
+
+### Značka `parallel-with:`
+
+Nalezenou souběžnost zapíše do pole `parallel-with:` u položky:
+
+```markdown
+- [ ] `T-041` Přepiš docs/lang/pl.md podle originálu
+  - parallel-with: any (izolovaný soubor docs/lang/, žádný sdílený stav; R23)
+- [ ] `T-042` Rate-limit /login
+  - parallel-with: T-050, docs (mění jen auth/; disjunktní vůči T-050 i sekci docs; R23)
+```
+
+| hodnota | znamená |
+|---|---|
+| `any` | vůči **čemukoli** — plně izolovaný modul, nesdílí soubor ani stav (nejsilnější, nejvzácnější) |
+| `T-0xx, T-0yy` | vůči **konkrétním** položkám, jejichž množina souborů je disjunktní |
+| typ/sekce (`docs`, `tests`, název sekce) | vůči **třídě** práce |
+| _(pole chybí)_ | **serial** — default; položka nesmí běžet vedle ničeho (současné chování) |
+
+Značka **vždy nese stopu** `(důvod, R<n>)` — přesně jako povýšený invariant (§6):
+čím se souběžnost doložila a v kterém kole. Je to `proof` pro paralelizaci.
+
+### храповик: raději neoznačit než označit špatně
+
+Paralelizér je **konzervativní**. Falešné `parallel-with: any` je **horší než
+serializace**: dva agenti sáhnou na týž soubor a přepíšou si práci. Proto platí
+totéž zlaté pravidlo jako u důkazu — **když si nejsi jistý, NEOZNAČUJ**. Default
+(bez pole) je bezpečný a nic nestojí. Značka jde jen **přidat nebo zúžit**; nikdy
+neruší cizí práci (храповик). Když se souběh za běhu ukáže jako kolizní, audit
+značku **degraduje** zpět na serial — stejně jako se degraduje porušený invariant.
+
+### „Poupravit tak, aby to šlo"
+
+Někdy dvě položky **skoro** jsou nezávislé — brání tomu jen zapletení. Paralelizér
+smí strukturu **poupravit tak, aby souběh šel**:
+
+- **Vytáhnout sdílený předpoklad** do explicitního `depends-on` na obou: po něm už
+  jsou sourozenci nezávislí a smějí se označit `parallel-with:` navzájem.
+- **Oddělit nezávislou část** (klobouk rozbíječe, `[>]` + děti): samostatný kus jde
+  pak vedle.
+
+Riskantní přestavbu nedělá naslepo — hodí řádek do `## Nahlášené` pro člověka
+/Údržbáře, stejně jako Synchronizátor u riskantního driftu.
+
+### Krátkověký a pouštěný opakovaně
+
+Paralelizér má **krátký život** a pouští se **vícekrát**: každý běh označí nebo
+umožní kus navíc; strom není třeba paralelizovat celý naráz. Runner mu dá
+**nápovědu** (`parallel-with` frontier: které `[ ]` jsou zrovna souběžně
+splnitelné a ještě neoznačené) a spouští ho jen tehdy, **když je co paralelizovat**
+— ≥2 souběžně splnitelné položky, aspoň jedna neoznačená (jinak roli přeskočí a
+kolo dělá Stavitel). Fázově je **nejhustší v `active`**, kde je frontier nejširší
+(v bootstrapu je položek málo, ve zralém je fronta úzká).
+
+### Kdo to pak SKUTEČNĚ pustí — lead pouští proudy, Paralelizér je hlídá
+
+Značky jsou **plán**, ne exekuce. Skutečné souběžné spuštění řídí **lead**
+(launcher / hlavní session), který kola pouští — přesně ten, kdo už i tak přiděluje
+čísla kol (§5, „číslo kola přiděluje ten, kdo kolo pouští"). Model:
+
+1. **Lead se rozhodne** (sám, nebo mu to řekne člověk) pustit `N` až všechny označené
+   úkoly **vedle sebe**: spawne `N` čerstvých agentů, každý zamčený na **svou** položku
+   (`lock: T-050@…`, per-item zámky — mechanismus §7 je už umí, cíl zámku smí být `T-0xx`,
+   nejen `R<n>`). Čísla kol rozdává **lead** ze svého jednoho místa (`R47, R48, …`), takže
+   se proudy nesrazí ani na čísle, ani na položce.
+2. **Paralelizér se spawne i jako hlídač.** Vedle proudů běží instance Paralelizéra,
+   která je **dozoruje**: audituje jejich `proof`, chytá případnou kolizi (dva sáhli na
+   totéž) a **opraví ji** (храповик-reopen), a **neruší leada, když nemusí** — eskaluje
+   jen to, co sám nerozsekne. Nejdřív ověří, že to fakt půjde, teprve pak dá zelenou.
+3. **Lead hlásí jak je zvyklý.** Když se proud dokončí, doplní výsledek a **zvedne
+   round** — jen to teď „bouchá" **častěji** (víc dokončení za stejný čas). Pojistka
+   zůstává: visící per-item zámek vyprší po `STALE_LOCK_MINUTES` (30 min), takže mrtvý
+   proud projekt nezabetonuje.
+
+> **Poctivě — referenční `runner.py` je jednoproudý.** Drží v Meta jediné pole
+> `lock:` a pouští jedno kolo naráz; **víceproudé spouštění je věc leada**, ne
+> referenčního runneru. Paralelizér vyrábí a hlídá plán souběhu; kdo z něj těží, je
+> launcher nad ním. Je to týž vztah jako u výřezu (§5.8): runner zůstává hloupý,
+> „chytrost" je v tom, kdo ho řídí.
+
+---
+
 ## 6. Povyšování na invarianty (dozrávání checků)
 
 Toto je mechanismus, kvůli kterému soubor „zmoudří" a přestane se opakovaně
@@ -759,6 +856,12 @@ Soubor je sdílený, proto potřebujeme lehkou disciplínu, ne databázi:
   po každém kole udělá commit — git je pak druhá vrstva řešení konfliktů.
 - **Stale-lock.** Claim starší než X minut (např. 30) smí kterýkoli agent
   převzít; zapíše to do logu.
+- **Souběžné proudy jen na značku.** Defaultně běží **jedno kolo naráz** (zámek kola
+  serializuje). Položky, které Paralelizér označil `parallel-with:` (§5.9), smí
+  **lead** pustit ve **víc proudech současně** — každý proud drží **per-item zámek**
+  (`lock: T-050@…`; cíl zámku smí být položka, ne jen kolo `R<n>`), čísla kol rozdává
+  lead ze svého jednoho místa, takže se proudy nesrazí. Bez značky = serial.
+  Referenční `runner.py` je jednoproudý; víceproud je věc leada nad ním.
 - **Člověk má přednost.** Ruční editace se nikdy nepřepisuje; agent se jí
   přizpůsobí v dalším kole.
 - **Kolo běží _vedle_ člověka, ne místo něj.** Kdo smyčku pouští (PM, hlavní
