@@ -225,6 +225,31 @@ totéž číslo: `lock: T-014@#007`.
 > ne celý config. Cílem je, aby šlo o rok později říct: *tohle zvládl levný model,
 > tohle ne.*
 
+### Model-tier politika — který model na kterou roli
+
+Z toho měření (§3.7 výše) plyne konkrétní politika: **nejdražší mozek jen tam, kde
+je fakt potřeba; bulk grunt práce levně; kde je čas, šetři ještě víc.** Role není
+jen režim kola — nese i **doporučený tier modelu**:
+
+| tier | model (default) | kdo | proč |
+|------|-----------------|-----|------|
+| `top` | Opus 4.8 | **lead** + úkoly typu **epic** | nejvíc kapacity; vyvolává se vzácně (owner mluví, nebo epic chce vlastní flow) |
+| `strong` | Fable 5 | **údržbové role** (čistič, řadič, synchronizátor, údržbář, paralelizér) | přetvářejí strom / plánují / audituje — musí být ostré, ale je jich málo a jsou efektivní/rychlé |
+| `base` | Sonnet 5 | **běžné kolo** (Stavitel) | dělník, kterých je nejvíc — vyvážený poměr cena/výkon |
+| `cheap` | Haiku 4.5 | Stavitel v **úsporném** režimu | noční/bezobslužný běh: je čas a храповik chytí chyby |
+
+Žebřík je `top > strong > base > cheap`. **Úsporný režim** (`--economy`, typicky noční
+běh) srazí **jen Stavitele** o stupeň (`base → cheap`) — údržbové role zůstávají ostré
+(`strong`), lead/epic vzácný `top`. Speciální role se neekonomizují: je jich málo a
+špatný úklid/plán je dražší než ušetřený token.
+
+**Runner jen DOPORUČÍ, nepřepíná.** Runner je model-agnostický (§Runner) — tier vloží
+do výstupu kola (`model_for_role(role, economy)`), ale skutečné routování dělá **lead**:
+je líný a drahý model drží, jen když s ním owner mluví; kolo pak pustí na tom, co runner
+doporučí. Mapa tier→model je **jediný knob** (přeřaď modely na jednom místě, logika se
+nemění). A protože identita nese reálný model, jde politiku podle historie **doměřovat**
+— když levný Stavitel opakovaně padá na určitý typ úkolu, povýší se ten typ o tier.
+
 **Historie Deníku je nedotknutelná.** Na starší řádky se NIKDY nesahá — ani
 oprava překlepu. Právě proto je Deník poctivé zrcadlo: agenti i lidé v něm
 reflektují **rozpor mezi původními plány a aktuální skutečností**, jak se v čase

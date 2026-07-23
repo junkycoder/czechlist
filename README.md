@@ -80,6 +80,9 @@ hotovo.
   sidecar `CHECKLIST.md.log`.
 - **Identita a jazyk** — `lang:` je hlavní metadatum; může být i vlastní varianta
   (dialekt, osobní styl). Dokument nese identitu svých lidských tvůrců.
+- **Model-tier routování** — role nese doporučený model: běžné kolo (Stavitel) levně
+  (base), údržbové role ostře (strong), lead/epic vzácně (top). `--economy` sráží noční
+  Stavitele o tier níž. Runner jen doporučí (je model-agnostický), routuje lead.
 - **Git-friendly, volitelně** — Issues→úkoly, PR validované přes CI (`--check`),
   Actions/Artifacts; `gh`/API/MCP; secrets v `.env.local`; lineární historie.
 - **CLI `cz`** — lidský vstup s realtime validací (`cz add/done/report/diary…`).

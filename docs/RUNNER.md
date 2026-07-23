@@ -50,14 +50,14 @@ Je to týž důvod, proč launcher přiděluje i číslo kola.
 
 ```
 - lock: none                                     # volno
-- lock: R11@Agent #031 Fable 5 since: <UTC>      # běží kolo (bere launcher)
-- lock: T-050@Agent #031 Fable 5 since: <UTC>    # agent ho v kroku 3 zúžil na položku
+- lock: R11@Agent #031 Sonnet 5 since: <UTC>     # běží běžné kolo (Stavitel = base model)
+- lock: T-050@Agent #031 Sonnet 5 since: <UTC>   # agent ho v kroku 3 zúžil na položku
 ```
 
 | Kdo pouští kolo | Čím vezme zámek |
 |---|---|
 | `runner.py` | sám, ve `loop()` před `call_agent` |
-| člověk / PM spawnující agenta ručně | `cz lock take --agent "Agent #031 Fable 5"` |
+| člověk / PM spawnující agenta ručně | `cz lock take --agent "Agent #031 Sonnet 5"` |
 
 Cizí **živý** zámek = kolo se nepustí (fail cheap — před voláním agenta, nula
 tokenů). Zámek **stárne** po 30 minutách (`STALE_LOCK_MINUTES`), jinak by mrtvý
@@ -103,6 +103,16 @@ kadence Čističe. Eventové role (Údržbář, Čistič nad dozrálou umbrellou
 **Paralelizér je výjimka z kadenčního vzorce:** nejhustší je v `active` (ne v bootstrapu),
 protože paralelizace se řídí šířkou frontier — ta je nejširší v aktivní fázi. Runner sám
 zůstává hloupý: vloží roli do promptu (viz `build_prompt`), práci dělá agent.
+
+## Model-tier — runner doporučí, lead routuje
+
+S rolí jde ruku v ruce **doporučený model** (`model_for_role(role, economy)`): běžné
+kolo (Stavitel) = `base` (Sonnet 5), údržbové role = `strong` (Fable 5), lead/epic =
+`top` (Opus 4.8, řeší launcher). Runner je model-agnostický, takže model **NEPŘEPÍNÁ** —
+jen ho vypíše u přijatého kola; skutečné routování dělá lead. `--economy` (noční/bezobslužný
+běh) srazí **jen Stavitele** o tier níž (`base → cheap`, Haiku 4.5); údržbové role zůstávají
+ostré. Celá politika a její odůvodnění jsou v návrhu (§3.7 „Model-tier politika"); mapa
+tier→model (`MODEL_TIER`) je jediný knob.
 
 ## Konec smyčky — fail fast, fail cheap
 

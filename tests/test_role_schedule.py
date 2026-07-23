@@ -118,6 +118,20 @@ if not R.parallel_hint(wide):
     fails.append("parallel_hint je prázdná na široké frontě")
 eq("parallel_hint prázdná na úzké frontě", R.parallel_hint(narrow), "")
 
+# ---- Model-tier politika (model_for_role) ----
+eq("Stavitel = base", R.model_for_role("stavitel"), R.MODEL_TIER["base"])
+eq("Stavitel economy = cheap", R.model_for_role("stavitel", economy=True), R.MODEL_TIER["cheap"])
+for r in ("cistic", "radic", "synchronizator", "udrzbar", "paralelizer"):
+    eq(f"{r} = strong", R.model_for_role(r), R.MODEL_TIER["strong"])
+    eq(f"{r} economy beze změny (special se neekonomizuje)",
+       R.model_for_role(r, economy=True), R.MODEL_TIER["strong"])
+eq("neznámá role → base fallback", R.model_for_role("epic"), R.MODEL_TIER["base"])
+# konzistence: každá role runneru má tier a každý tier existuje v mapě modelů
+if set(R.ROLES) - set(R.ROLE_TIER):
+    fails.append("některá role v ROLES nemá tier v ROLE_TIER")
+if not all(t in R.MODEL_TIER for t in R.ROLE_TIER.values()):
+    fails.append("ROLE_TIER ukazuje na tier mimo MODEL_TIER")
+
 
 if fails:
     print(f"✘ test_role_schedule: {len(fails)} selhání:")
@@ -125,4 +139,4 @@ if fails:
         print(f"   - {f}")
     sys.exit(1)
 print("✔ test_role_schedule: OK (fáze, deterministický vzorec, hustota dle fáze, "
-      "eventové role, Paralelizér: rozvrh + gate + priorita)")
+      "eventové role, Paralelizér: rozvrh + gate + priorita, model-tier politika)")
