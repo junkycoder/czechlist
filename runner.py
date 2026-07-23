@@ -574,7 +574,11 @@ MODEL_TIER = {
     "strong": "Fable 5",     # speciální (údržbové) role — chytré, ale efektivní/rychlé
     "base":   "Sonnet 5",    # běžné kolo (Stavitel) — výchozí dělník
     "cheap":  "Haiku 4.5",   # úsporný fallback pro noční/bezobslužné běhy
+    "local":  "lokální runtime (Ollama)",  # mechanická práce zdarma na vlastním stroji
 }
+# Pozn.: `local` je tier PER-ÚKOL, ne per-role — vybírá ho launcher pro položky
+# označené `local-ok:` (Paralelizér doložil, že jdou delegovat lokálně). model_for_role
+# ho proto nevrací; kdo umí lokálně, řekne to položka. Viz `local_ok_items` a SPEC §3.7.
 # role → tier. Stavitel je `base` (v úsporném režimu klesá na `cheap`); údržbové
 # role jsou `strong` — je jich málo a chceš je ostré, tak se NEekonomizují. Lead a
 # úkoly typu `epic` řeší launcher zvlášť (tier `top`) — nejsou to kola runneru.
@@ -643,6 +647,21 @@ def marked_parallel(text: str) -> set[str]:
     for block in re.split(r"(?=^\s*- \[)", text, flags=re.M):
         m = re.match(r"^\s*- \[[ x~?!QD>\-]\]\s+`(T-\d+)`", block)
         if m and PARALLEL_RE.search(block):
+            out.add(m.group(1))
+    return out
+
+
+LOCAL_OK_RE = re.compile(r"local-ok:[ \t]*(\S.*)")  # nutně NEPRÁZDNÁ hodnota (proof)
+
+
+def local_ok_items(text: str) -> set[str]:
+    """ID položek s neprázdným `local-ok:` — Paralelizér doložil, že je lze delegovat
+    na lokální runtime (mechanická práce: dlouhé průchody, překlady, formátování).
+    Launcher je pak pustí lokálně (Ollama…) místo placeného modelu. Viz SPEC §3.7."""
+    out: set[str] = set()
+    for block in re.split(r"(?=^\s*- \[)", text, flags=re.M):
+        m = re.match(r"^\s*- \[[ x~?!QD>\-]\]\s+`(T-\d+)`", block)
+        if m and LOCAL_OK_RE.search(block):
             out.add(m.group(1))
     return out
 
@@ -763,8 +782,14 @@ _ROLE_MODE = {
                     "zapletení, smíš strukturu POUPRAVIT tak, aby souběh šel: vytáhnout sdílený "
                     "předpoklad do explicitního depends-on (pak jsou sourozenci nezávislí), nebo "
                     "klobouk rozbíječe a oddělit nezávislou část. Riskantní přestavbu nedělej "
-                    "naslepo — řádek do ## Nahlášené. Nemaž cizí práci. Zapiš do deníku, cos "
-                    "označil/umožnil."),
+                    "naslepo — řádek do ## Nahlášené. Nemaž cizí práci. "
+                    "LOKÁLNÍ DELEGACE: kde je úkol mechanický (dlouhý průchod, překlad z EN, "
+                    "formátování), ověř a dolož, že ho zvládne lokální runtime (Ollama…), a "
+                    "označ ho `local-ok: <proof>` — launcher ho pak pustí lokálně zdarma místo "
+                    "placeného modelu. NA KONCI: dej do ## Nahlášené jedno DOPORUČENÍ, co by "
+                    "budoucí souběh nejvíc odemklo (např. rozdělit T-040, sdílený util blokuje "
+                    "3 sourozence) — návrh ke schválení leadem/ownerem, ne příkaz. "
+                    "Zapiš do deníku, cos označil/umožnil/doporučil."),
 }
 
 
