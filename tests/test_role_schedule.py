@@ -131,6 +131,14 @@ if set(R.ROLES) - set(R.ROLE_TIER):
     fails.append("některá role v ROLES nemá tier v ROLE_TIER")
 if not all(t in R.MODEL_TIER for t in R.ROLE_TIER.values()):
     fails.append("ROLE_TIER ukazuje na tier mimo MODEL_TIER")
+eq("local je nejnižší tier (mimo role, per-úkol)", "local" in R.MODEL_TIER, True)
+
+# ---- Lokální delegace (local_ok_items) ----
+locdoc = ("## Meta\n- round: 3\n\n## Sekce A\n"
+          "- [ ] `T-001` Přelož pl.md\n  - local-ok: ollama qwen2.5 -> diff 0, R3\n  - proof:\n"
+          "- [ ] `T-002` Auth\n  - proof:\n"
+          "- [ ] `T-003` Formát\n  - local-ok:\n  - proof:\n\n## Deník\n")  # prázdné local-ok se nepočítá
+eq("local_ok_items bere jen neprázdné", R.local_ok_items(locdoc), {"T-001"})
 
 
 if fails:

@@ -96,9 +96,10 @@ proof**) · `[?]` hotovo, čeká na ověření člověkem (má verify) · `[!]` 
 - Do `## Deníku` jen přidávej na konec, `Autor: text` (Autor = `Agent #<č> <model>
   <jméno>` nebo `Člověk <jméno>`). **Historie Deníku je nedotknutelná** — nikdy
   neupravuj starší řádky. Do souboru nepiš žádný `## Log` (řeší runner, viz krok 6).
-- Do `## Nahlášené` píše **člověk** (vstup shora) — a jako výjimka **Synchronizátor**,
-  když narazí na riskantní drift codebase (viz níže). Jinak ji smíš jen číst a řešit;
-  po vyřízení píšeš shrnutí do `## Vyřešeno` (s `version`), ne do Nahlášeného.
+- Do `## Nahlášené` píše **člověk** (vstup shora) — a jako výjimka **Synchronizátor**
+  (riskantní drift codebase) a **Paralelizér** (doporučení k souběhu ke schválení).
+  Jinak ji smíš jen číst a řešit; po vyřízení píšeš shrnutí do `## Vyřešeno` (s
+  `version`), ne do Nahlášeného.
 - `[x]` vždy s `proof`, `[?]` vždy s `verify`, `[!]` vždy s `blocker`,
   `[Q]` vždy s `questions`, `[D]` vždy s `dispute`, `[>]` vždy se `split-into`.
 - **Zákaz blbé poslušnosti:** raději `[Q]`/`[D]` než předstírané `[x]` na vadném
@@ -158,6 +159,17 @@ Riskantní přestavbu nedělej naslepo — řádek do `## Nahlášené`. Nikdy n
 (храповик). Jsi **krátkověký a pouštíš se opakovaně**: každé kolo označíš/umožníš kus
 navíc. (Skutečné spuštění N proudů řídí lead, který tě pouští; ten může spawnout i
 tvou hlídací instanci nad rozjetými proudy — viz SPEC §5.9.)
+
+Máš ještě dvě věci navíc:
+- **Lokální delegace.** Kde je úkol **mechanický** (dlouhý průchod, překlad z EN,
+  formátování), ověř a **dolož**, že ho zvládne lokální runtime (Ollama a spol.), a
+  označ ho `local-ok: <proof>` (např. `ollama run qwen2.5-coder → diff 0 vs. referenci`).
+  Launcher ho pak pustí lokálně **zdarma** místo placeného modelu. Stejný důkazní práh
+  jako všude: bez doložení neoznačuj.
+- **Doporučení na konec.** Dej do `## Nahlášené` jedno **doporučení**, co by budoucí
+  souběh nejvíc odemklo (např. „rozdělit `T-040` — sdílený util blokuje 3 sourozence"
+  nebo „stabilizovat rozhraní `X`, pak jdou `T-05x` paralelně"). Je to **návrh ke
+  schválení** leadem/ownerem, ne příkaz — proto do Nahlášeného, ne rovnou do položek.
 
 Zapiš do logu, co ses sloučil/sbalil/povýšil/přerovnal/vyřídil/synchronizoval/označil k souběhu.
 

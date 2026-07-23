@@ -116,6 +116,7 @@ Pole:
 | `related:` | kdokoli | měkké odkazy na příbuzné položky (nezávislost, jen kontext) |
 | `prio:` | řadič / člověk | volitelná priorita `P0`/`P1`/`P2` (default P2), pomůcka pro řadiče (viz §5.5) |
 | `parallel-with:` | paralelizér | vůči čemu smí položka běžet **souběžně**: `any` / `T-0xx` / typ/sekce. Bez pole = serial (default). Nese stopu `(důvod, R<n>)` (viz §5.9) |
+| `local-ok:` | paralelizér | doloženo, že úkol lze delegovat na **lokální runtime** (mechanická práce: překlad, formátování, dlouhý průchod). Hodnota = důkaz. Bez pole = jede placený model (viz §3.7) |
 
 ### 3.4 Log — sidecar, mimo checklist
 
@@ -236,12 +237,38 @@ jen režim kola — nese i **doporučený tier modelu**:
 | `top` | Opus 4.8 | **lead** + úkoly typu **epic** | nejvíc kapacity; vyvolává se vzácně (owner mluví, nebo epic chce vlastní flow) |
 | `strong` | Fable 5 | **údržbové role** (čistič, řadič, synchronizátor, údržbář, paralelizér) | přetvářejí strom / plánují / audituje — musí být ostré, ale je jich málo a jsou efektivní/rychlé |
 | `base` | Sonnet 5 | **běžné kolo** (Stavitel) | dělník, kterých je nejvíc — vyvážený poměr cena/výkon |
-| `cheap` | Haiku 4.5 | Stavitel v **úsporném** režimu | noční/bezobslužný běh: je čas a храповik chytí chyby |
+| `cheap` | Haiku 4.5 | Stavitel v **úsporném** režimu | noční/bezobslužný běh: je čas a храповик chytí chyby |
+| `local` | lokální runtime (Ollama…) | úkoly s `local-ok:` | mechanická práce zdarma na vlastním stroji — per-úkol, ne per-role |
 
-Žebřík je `top > strong > base > cheap`. **Úsporný režim** (`--economy`, typicky noční
-běh) srazí **jen Stavitele** o stupeň (`base → cheap`) — údržbové role zůstávají ostré
-(`strong`), lead/epic vzácný `top`. Speciální role se neekonomizují: je jich málo a
-špatný úklid/plán je dražší než ušetřený token.
+Žebřík je `top > strong > base > cheap`, a pod ním ještě `local` (zdarma). **Úsporný
+režim** (`--economy`, typicky noční běh) srazí **jen Stavitele** o stupeň
+(`base → cheap`) — údržbové role zůstávají ostré (`strong`), lead/epic vzácný `top`.
+Speciální role se neekonomizují: je jich málo a špatný úklid/plán je dražší než
+ušetřený token.
+
+### Lokální delegace — co jde zdarma, jde zdarma
+
+`local` není tier role, ale **cíl úkolu**. Spousta práce ve smyčce je **mechanická**
+a nepotřebuje frontier model: **překlady** (`docs/lang/` z EN), **formátování**, dlouhé
+deterministické **průchody**, lint-fix, hromadné přejmenování. Takové úkoly Paralelizér
+**identifikuje a doloží** (`local-ok: <proof>`, např. `ollama run qwen2.5-coder → diff 0
+vs. referenci`) a launcher je pak pustí na **lokálním runtime zdarma** místo placeného
+modelu. Důkazní práh drží: bez doloženého lokálního běhu se neoznačuje (falešné
+`local-ok` = tichý regres v překladu/formátu, který nikdo nechytí).
+
+**Doporučené lokální runtime** (od nejsnazšího):
+
+| runtime | pro koho | pozn. |
+|---------|----------|-------|
+| **Ollama** | default, „prostě funguje" | jeden příkaz, model zoo, OpenAI-kompat. API na `localhost:11434` |
+| **llama.cpp** | max výkon / malá paměť | nejnižší vrstva, GGUF kvantizace, bez démona |
+| **LM Studio** | kdo chce GUI | klik-a-běž, taky OpenAI-kompat. server |
+| **vLLM** | dávkový průchod / server | vysoký throughput, když děláš stovky překladů naráz |
+
+**Modely na mechanickou práci** (malé, rychlé, lokální): `qwen2.5-coder` (kód,
+formát, lint-fix), `llama3.2` / `gemma2` (překlad, přepis textu). Cíl: co zvládne
+3–8B model na tvém stroji, ať neplatí Haiku — a to se **měří** stejně jako tiery
+(§3.7): když lokální model na typ úkolu opakovaně selže, ten typ `local-ok` ztratí.
 
 **Runner jen DOPORUČÍ, nepřepíná.** Runner je model-agnostický (§Runner) — tier vloží
 do výstupu kola (`model_for_role(role, economy)`), ale skutečné routování dělá **lead**:
@@ -816,6 +843,24 @@ splnitelné a ještě neoznačené) a spouští ho jen tehdy, **když je co para
 — ≥2 souběžně splnitelné položky, aspoň jedna neoznačená (jinak roli přeskočí a
 kolo dělá Stavitel). Fázově je **nejhustší v `active`**, kde je frontier nejširší
 (v bootstrapu je položek málo, ve zralém je fronta úzká).
+
+### Dvě věci navíc: lokální delegace a doporučení na konec
+
+Paralelizér při té analýze vidí i dvě věci, které stojí za zapsání:
+
+- **Lokální delegace (`local-ok:`).** Kde je úkol **mechanický** (překlad z EN,
+  formátování, dlouhý deterministický průchod), ověří a **doloží**, že ho zvládne
+  lokální runtime, a označí ho `local-ok: <proof>`. Launcher ho pak pustí zdarma na
+  vlastním stroji místo placeného modelu (viz §3.7 „Lokální delegace"). Stejný důkazní
+  práh: bez doloženého lokálního běhu se neoznačuje.
+- **Doporučení na konec (do `## Nahlášené`).** Kromě toho, co označí *teď*, zapíše
+  jedno **doporučení, co by budoucí souběh nejvíc odemklo** — typicky strukturální
+  zásah, na který sám nesmí sáhnout naslepo: „rozdělit `T-040`, sdílený util blokuje
+  3 sourozence", „stabilizovat rozhraní `X`, pak jdou `T-05x` paralelně". Je to
+  **návrh ke schválení** leadem/ownerem (proto do `## Nahlášené`, ne rovnou do
+  položek — jako riskantní drift u Synchronizátora). Když ho lead/owner přijme,
+  Údržbář ho přejme; příští Paralelizér pak označí, co se odemklo. Tím se plánování
+  souběhu **posouvá dopředu kolo po kole** — храповик plánu (jen přidat/zpřesnit).
 
 ### Kdo to pak SKUTEČNĚ pustí — lead pouští proudy, Paralelizér je hlídá
 
