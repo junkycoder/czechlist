@@ -899,6 +899,73 @@ def cmd_stats(path, a):
         print("  ✔ nic nehoří — žádný spor, otázka, blokace ani hlášení. Smyčka může běžet.")
 
 
+# --------- log: čtení posledních kol / append řádku bez křehkých kotev ---------
+def _log_section_lines(text):
+    """Všechny odrážky z ## Log (nejen '- R…' — patří sem i '- sync · …' zápisy)."""
+    m = re.search(r"(?m)^##\s+Log\s*$", text)
+    if not m:
+        return []
+    rest = text[m.end():]
+    nm = re.search(r"(?m)^##\s+\S", rest)
+    body = rest[:nm.start()] if nm else rest
+    return [l for l in body.splitlines() if l.strip().startswith("- ")]
+
+
+def cmd_log(path, a):
+    """--tail N: posledních N řádků Logu (in-file ## Log, jinak sidecar .log).
+    S textem: append řádku na konec ## Log — strukturní operace místo ručního
+    editu, žádné kotvení na dvojznačný řetězec „## Log" v próze."""
+    text = R.read(path)
+    if a.line:
+        if not re.search(r"(?m)^##\s+Log\s*$", text):
+            die(f"## Log v souboru není — log tohoto projektu píše runner do sidecar "
+                f"{os.path.basename(R.log_path_for(path))}")
+        line = a.line if a.line.lstrip().startswith("-") else f"- {a.line}"
+        commit(path, append_to_section(text, "Log", line), "log append")
+        return
+    n = a.tail or 10
+    lines = _log_section_lines(text)
+    src = "## Log"
+    if not lines:
+        lines = [l for l in R.read_log(path).splitlines() if l.strip().startswith("- ")]
+        src = os.path.basename(R.log_path_for(path))
+    if not lines:
+        print("cz: žádné log řádky (## Log v souboru není a sidecar je prázdný)")
+        return
+    print(f"cz log — posledních {min(n, len(lines))} z {len(lines)} řádků ({src}):")
+    for l in lines[-n:]:
+        print(l)
+
+
+# --------- last: poslední uzavřená položka s důkazem (audit na začátku kola) ---------
+def cmd_last(path, a):
+    """Poslední uzavřená ([x]/[?]) položka + její proof/verify. Kolo začíná auditem
+    předchůdce — tohle ho servíruje jedním příkazem místo lovení v Logu."""
+    text = R.read(path)
+    state_by = {i: s for (s, i, _n, _b) in _stat_blocks(text)}
+    lines = _log_section_lines(text) or \
+        [l for l in R.read_log(path).splitlines() if l.strip().startswith("- ")]
+    for line in reversed(lines):
+        for i in re.findall(R.ID_PATTERN, line):
+            if state_by.get(i) not in ("x", "?"):
+                continue
+            span = item_block_span(text, i)
+            if not span:
+                continue          # ID žije v subchecklistu — hledej dalšího kandidáta
+            print(f"cz last — poslední uzavřená: {i} [{state_by[i]}]")
+            print(f"  log: {_short(line.strip(), 160)}")
+            print(text[span[0]:span[1]].rstrip())
+            return
+    closed = [(s, i) for (s, i, _n, _b) in _stat_blocks(text) if s in ("x", "?")]
+    if not closed:
+        print("cz: žádná uzavřená položka ([x]/[?]) — není co auditovat")
+        return
+    s, i = closed[-1]
+    span = item_block_span(text, i)
+    print(f"cz last — poslední uzavřená: {i} [{s}] (bez Logu — poslední v pořadí souboru)")
+    print(text[span[0]:span[1]].rstrip())
+
+
 # --------- update: aktualizuj NÁSTROJ czechlist (cz + runner.py) z upstreamu ---------
 # Pointa: v cizím repu (kam se czechlist jen zkopíroval) stáhne novější vydání a
 # přepíše lokální kopie nástroje. NEsahá na CHECKLIST.md ani na kód projektu — jen na sebe.
@@ -1031,6 +1098,10 @@ def main():
     s = sub.add_parser("stats", help="stav checklistu + co hoří na call (read-only)")
     s.add_argument("--json", action="store_true",
                    help="strojový výstup pro orchestrátor (stejná data jako lidský)")
+    s = sub.add_parser("log", help="posledních N řádků Logu / append řádku bez ručních kotev")
+    s.add_argument("line", nargs="?", help="řádek k appendu na konec ## Log (bez něj: čtení)")
+    s.add_argument("--tail", type=int, metavar="N", help="vypiš posledních N řádků (výchozí 10)")
+    sub.add_parser("last", help="poslední uzavřená položka ([x]/[?]) s proof/verify")
     s = sub.add_parser("update")
     s.add_argument("--repo", help=f"upstream owner/repo (výchozí {CZ_REPO})")
     s.add_argument("--ref", help="přišpendli konkrétní tag/větev/commit (přeskočí porovnání verzí)")
@@ -1044,7 +1115,8 @@ def main():
      "block": cmd_block, "ask": cmd_ask, "dispute": cmd_dispute, "split": cmd_split,
      "report": cmd_report, "resolve": cmd_resolve, "diary": cmd_diary,
      "lock": cmd_lock, "sync": cmd_sync, "init": cmd_sync, "doctor": cmd_doctor,
-     "stats": cmd_stats, "update": cmd_update}[a.cmd](a.file, a)
+     "stats": cmd_stats, "log": cmd_log, "last": cmd_last,
+     "update": cmd_update}[a.cmd](a.file, a)
 
 
 if __name__ == "__main__":

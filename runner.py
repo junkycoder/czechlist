@@ -664,10 +664,29 @@ def lint(text: str, path: str | None = None) -> list[str]:
     return errs
 
 
+FILE_WARN_BYTES = 256 * 1024      # nad tímhle soubor nejde načíst nástroji s limitem
+LOG_LINE_WARN_BYTES = 1024        # „terse" = 1 KRÁTKÝ řádek/kolo
+
+
+def _hygiene_warnings(text: str) -> list[str]:
+    """Soubor dusící sám sebe: velikost a kilobajtové řádky ## Log. Varovat průběžně —
+    řez (Log/Archiv ven, velké úkoly do [>↑]) je levný teď, drahý po roce (viz R63)."""
+    out = []
+    nbytes = len(text.encode("utf-8"))
+    if nbytes > FILE_WARN_BYTES:
+        out.append(f"W-FILE-SIZE: soubor má {nbytes // 1024} KB (> {FILE_WARN_BYTES // 1024} KB) "
+                   f"— nástroje s limitem ho nenačtou celý; řež ## Log/## Archiv, velké úkoly do [>↑]")
+    longs = [l for l in log_lines(text) if len(l.encode("utf-8")) > LOG_LINE_WARN_BYTES]
+    if longs:
+        out.append(f"W-LOG-LINE: {len(longs)}× řádek ## Log přes {LOG_LINE_WARN_BYTES} B "
+                   f"— terse = 1 krátký řádek/kolo; detail patří do commitu, ne do Logu")
+    return out
+
+
 def lint_warnings(text: str, path: str | None = None) -> list[str]:
     """Neblokující nálezy (W-*). Drží se stranou od lint(), aby `cz check` a zápis
     kvůli varování nespadly — SPEC § 5.3 chce u chybějícího cíle varování, ne chybu."""
-    return _umbrella_link_warnings(text, path)
+    return _umbrella_link_warnings(text, path) + _hygiene_warnings(text)
 
 
 # --------------------------------------------------------------------------- #
