@@ -728,75 +728,173 @@ def _short(s, n=100):
     return s if len(s) <= n else s[:n - 1] + "…"
 
 
-def cmd_stats(path, a):
-    """Stav checklistu + co hoří (potřebuje člověka NA CALL). Čistě read-only."""
+def _count_states(blocks):
+    c = {}
+    for (s, _i, _n, _b) in blocks:
+        c[s] = c.get(s, 0) + 1
+    return c
+
+
+def _section_stats(text):
+    """[(název sekce, counts, počet položek)] — jen sekce, které položky mají."""
+    parts = re.split(r"(?m)^##[ \t]+(.+?)[ \t]*$", text)
+    out = []
+    for hdr, body in zip(parts[1::2], parts[2::2]):
+        blocks = _stat_blocks(body)
+        if blocks:
+            out.append((hdr, _count_states(blocks), len(blocks)))
+    return out
+
+
+def _sub_checklists(text, path, _seen=None, _depth=0):
+    """[(id deštníku, relativní cesta, obsah)] všech dosažitelných subchecklistů [>↑].
+    Rekurzivně (dítě smí být samo deštníkem, SPEC § 3.5); cykly hlídá _seen —
+    stats je nesmí roztočit, od hlášení cyklu je E-UMBRELLA-CYCLE v checku."""
+    if _depth >= R.UMBRELLA_MAX_DEPTH:
+        return []
+    seen = _seen if _seen is not None else {os.path.realpath(path)}
+    root = R.umbrella_root(path)
+    out = []
+    for id_, _h in R.umbrella_items(text):
+        if not id_:
+            continue
+        tgt = R.umbrella_target(id_, root)
+        if not tgt or os.path.realpath(tgt) in seen:
+            continue
+        try:
+            body = R.read(tgt)
+        except OSError:
+            continue
+        seen.add(os.path.realpath(tgt))
+        out.append((id_, os.path.relpath(tgt, root), body))
+        out += _sub_checklists(body, tgt, seen, _depth + 1)
+    return out
+
+
+def _item_fires(blocks, origin=""):
+    """Strukturované ohně z položek (spor > otázka > blokace > verify)."""
+    where = f" ({origin})" if origin else ""
+    fires = []
+    for kind, state, label, get in (
+            ("dispute", "D", "spor", lambda b: _field(b, "dispute")),
+            ("question", "Q", "otázka", _first_question),
+            ("blocker", "!", "blocker", lambda b: _field(b, "blocker")),
+            ("verify", "?", "ověř člověkem", lambda b: _field(b, "verify"))):
+        for (s, i, n, b) in blocks:
+            if s == state:
+                fires.append({"kind": kind, "id": i, "file": origin or None,
+                              "text": f"[{state}] {i}{where} {n} — {label}: {get(b) or '—'}"})
+    return fires
+
+
+def gather_stats(path):
+    """Sesbírá všechna data pro stats do dictu (společné pro lidský výstup i --json)."""
     root = os.path.dirname(os.path.abspath(path)) or "."
     text = R.read(path)
     blocks = _stat_blocks(text)
-    counts = {}
-    for (s, _i, _n, _b) in blocks:
-        counts[s] = counts.get(s, 0) + 1
-    total = len(blocks)
+    subs = _sub_checklists(text, path)
+    sub_blocks = [(sid, rel, _stat_blocks(body)) for sid, rel, body in subs]
+    all_blocks = blocks + [b for _sid, _rel, bs in sub_blocks for b in bs]
+    counts = _count_states(all_blocks)
+    total = len(all_blocks)
     live = total - counts.get("-", 0)          # zrušené se do postupu nepočítají
     done = counts.get("x", 0)
-    pct = round(100 * done / live) if live else 0
-    bar_n = 20
-    fill = round(bar_n * done / live) if live else 0
-    name = _project_name(root, None)
-    print(f"czechlist stats — „{name}\"  (kolo {R.get_round(text)}, fáze {R.project_phase(text)}, "
-          f"checklist v{meta_get(text, 'version', '?')}, nástroj v{getattr(R, '__version__', '?')})")
-    stav = ", ".join(f"{counts[s]}× {_STATE_NAME.get(s, s)}" for s in sorted(counts)) or "prázdno"
-    print(f"  položky:  {total} ({stav})")
-    print(f"  postup:   [{'█' * fill}{'░' * (bar_n - fill)}] {done}/{live} hotovo ({pct} %), "
-          f"otevřených {len(R.open_items(text))}")
-    front = R.actionable_frontier(text)
-    if front:
-        line = (f"  fronta:   splnitelných hned {len(front)}"
-                f" ({', '.join(front[:6])}{', …' if len(front) > 6 else ''})")
-        par = [i for i in front if i in R.marked_parallel(text)]
-        if par:
-            line += f", z toho parallel-with: {len(par)}"
-        print(line)
-        print(f"            další na řadě: {R.next_actionable(text)}")
-    else:
-        print("  fronta:   žádný splnitelný [ ] úkol — hotovo, nebo vše čeká na člověka")
-    h = R.lock_holder(text)
-    if h:
-        print(f"  zámek:    {h[0]}@{h[1]}" + (f" since: {h[2]}" if h[2] else "")
-              + (" (VYPRŠELÝ)" if R.lock_is_stale(h) else " — kolo právě běží"))
 
     # 🔥 co hoří — seřazené podle naléhavosti (rozbitý soubor > spor > otázka >
     # hlášení > blokace > verify > vypršelý zámek > thrash > drift)
-    fires = []
-    for e in R.lint(text):
-        fires.append(f"✘ check: {e}")
-    for (s, i, n, b) in blocks:
-        if s == "D":
-            fires.append(f"[D] {i} {n} — spor: {_field(b, 'dispute') or '—'}")
-    for (s, i, n, b) in blocks:
-        if s == "Q":
-            fires.append(f"[Q] {i} {n} — otázka: {_first_question(b) or '—'}")
-    for r in _reported_lines(text):
-        fires.append(f"nahlášené: {r}")
-    for (s, i, n, b) in blocks:
-        if s == "!":
-            fires.append(f"[!] {i} {n} — blocker: {_field(b, 'blocker') or '—'}")
-    for (s, i, n, b) in blocks:
-        if s == "?":
-            fires.append(f"[?] {i} {n} — ověř člověkem: {_field(b, 'verify') or '—'}")
+    h = R.lock_holder(text)
+    fires = [{"kind": "check", "id": None, "file": None, "text": f"✘ check: {e}"}
+             for e in R.lint(text, path)]
+    fires += [{"kind": "check-warning", "id": None, "file": None, "text": f"⚠ {w}"}
+              for w in R.lint_warnings(text, path)]
+    item_fires = _item_fires(blocks) + [f for sid, rel, bs in sub_blocks
+                                        for f in _item_fires(bs, rel)]
+    order = {"dispute": 0, "question": 1, "blocker": 3, "verify": 4}
+    item_fires.sort(key=lambda f: order[f["kind"]])
+    reported = [{"kind": "reported", "id": None, "file": None, "text": f"nahlášené: {r}"}
+                for r in _reported_lines(text)]
+    # hlášení mezi otázky a blokace (naléhavostí je to vstup člověka, jako otázka)
+    cut = len([f for f in item_fires if order[f["kind"]] < 3])
+    fires += item_fires[:cut] + reported + item_fires[cut:]
     if h and R.lock_is_stale(h):
-        fires.append(f"zámek {h[0]}@{h[1]} VYPRŠEL — uvolni: cz lock release --agent \"{h[1]}\"")
+        fires.append({"kind": "stale-lock", "id": None, "file": None,
+                      "text": f"zámek {h[0]}@{h[1]} VYPRŠEL — uvolni: cz lock release --agent \"{h[1]}\""})
     for i, n_re in sorted(R.reopen_counts(R.read_log(path)).items()):
         if n_re > 2:
-            fires.append(f"thrash: {i} reopenutý {n_re}× — potřebuje rozhodnutí člověka")
+            fires.append({"kind": "thrash", "id": i, "file": None,
+                          "text": f"thrash: {i} reopenutý {n_re}× — potřebuje rozhodnutí člověka"})
     n_since = _git_since_lcl(root)
     if n_since:
-        fires.append(f"drift: {n_since} commitů od posledního lcl kola — mrkni na cz sync")
+        fires.append({"kind": "drift", "id": None, "file": None,
+                      "text": f"drift: {n_since} commitů od posledního lcl kola — mrkni na cz sync"})
 
-    if fires:
-        print(f"  🔥 hoří ({len(fires)}):")
-        for f_ in fires:
-            print(f"    - {_short(f_)}")
+    front = R.actionable_frontier(text)
+    return {
+        "project": _project_name(root, None),
+        "round": R.get_round(text), "phase": R.project_phase(text),
+        "checklist_version": meta_get(text, "version", "?"),
+        "tool_version": getattr(R, "__version__", "?"),
+        "counts": counts, "counts_root": _count_states(blocks),
+        "total": total, "live": live, "done": done,
+        "pct": round(100 * done / live) if live else 0,
+        "open": len([s for (s, _i, _n, _b) in all_blocks if s in R.OPEN_STATES]),
+        "sections": [{"name": nm, "counts": c, "total": n}
+                     for nm, c, n in _section_stats(text)],
+        "subchecklists": [{"id": sid, "file": rel, "counts": _count_states(bs),
+                           "total": len(bs)} for sid, rel, bs in sub_blocks],
+        "frontier": front, "next": R.next_actionable(text),
+        "parallel_marked": sorted(i for i in front if i in R.marked_parallel(text)),
+        "lock": ({"target": h[0], "agent": h[1], "since": h[2],
+                  "stale": R.lock_is_stale(h)} if h else None),
+        "fires": fires,
+    }
+
+
+def _fmt_counts(c):
+    return ", ".join(f"{c[s]}× {_STATE_NAME.get(s, s)}" for s in sorted(c)) or "prázdno"
+
+
+def cmd_stats(path, a):
+    """Stav checklistu + co hoří (potřebuje člověka NA CALL). Čistě read-only."""
+    d = gather_stats(path)
+    if getattr(a, "json", False):
+        print(json.dumps(d, ensure_ascii=False, indent=2))
+        return
+    print(f"czechlist stats — „{d['project']}\"  (kolo {d['round']}, fáze {d['phase']}, "
+          f"checklist v{d['checklist_version']}, nástroj v{d['tool_version']})")
+    subs = d["subchecklists"]
+    poloz = f"  položky:  {d['total']} ({_fmt_counts(d['counts'])})"
+    if subs:
+        n_sub = sum(s["total"] for s in subs)
+        poloz += f" — z toho {n_sub} v {len(subs)} subchecklistech"
+    print(poloz)
+    bar_n = 20
+    fill = round(bar_n * d["done"] / d["live"]) if d["live"] else 0
+    print(f"  postup:   [{'█' * fill}{'░' * (bar_n - fill)}] {d['done']}/{d['live']} "
+          f"hotovo ({d['pct']} %), otevřených {d['open']}")
+    for s in d["sections"]:
+        print(f"    · {_short(s['name'], 44):<44} {s['total']:>3}  ({_fmt_counts(s['counts'])})")
+    for s in subs:
+        print(f"    ↑ {_short(s['id'] + ' — ' + s['file'], 44):<44} {s['total']:>3}  "
+              f"({_fmt_counts(s['counts'])})")
+    if d["frontier"]:
+        line = (f"  fronta:   splnitelných hned {len(d['frontier'])}"
+                f" ({', '.join(d['frontier'][:6])}{', …' if len(d['frontier']) > 6 else ''})")
+        if d["parallel_marked"]:
+            line += f", z toho parallel-with: {len(d['parallel_marked'])}"
+        print(line)
+        print(f"            další na řadě: {d['next']}")
+    else:
+        print("  fronta:   žádný splnitelný [ ] úkol — hotovo, nebo vše čeká na člověka")
+    if d["lock"]:
+        lk = d["lock"]
+        print(f"  zámek:    {lk['target']}@{lk['agent']}"
+              + (f" since: {lk['since']}" if lk["since"] else "")
+              + (" (VYPRŠELÝ)" if lk["stale"] else " — kolo právě běží"))
+    if d["fires"]:
+        print(f"  🔥 hoří ({len(d['fires'])}):")
+        for f_ in d["fires"]:
+            print(f"    - {_short(f_['text'])}")
     else:
         print("  ✔ nic nehoří — žádný spor, otázka, blokace ani hlášení. Smyčka může běžet.")
 
@@ -930,7 +1028,9 @@ def main():
     s = sub.add_parser("sync", aliases=["init"]); s.add_argument("--name")
     s.add_argument("--lang", default="cs"); s.add_argument("--force", action="store_true")
     sub.add_parser("doctor")
-    sub.add_parser("stats", help="stav checklistu + co hoří na call (read-only)")
+    s = sub.add_parser("stats", help="stav checklistu + co hoří na call (read-only)")
+    s.add_argument("--json", action="store_true",
+                   help="strojový výstup pro orchestrátor (stejná data jako lidský)")
     s = sub.add_parser("update")
     s.add_argument("--repo", help=f"upstream owner/repo (výchozí {CZ_REPO})")
     s.add_argument("--ref", help="přišpendli konkrétní tag/větev/commit (přeskočí porovnání verzí)")

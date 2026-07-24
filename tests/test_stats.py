@@ -9,7 +9,7 @@ sidecar logu. Když nic nehoří, řekne to explicitně.
 
 Spuštění:  python3 tests/test_stats.py
 """
-import contextlib, importlib.util, io, os, sys, tempfile
+import contextlib, importlib.util, io, json, os, sys, tempfile
 from importlib.machinery import SourceFileLoader
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -90,7 +90,12 @@ CLEAN = """<!-- lcl:v1 -->
 """
 
 
-def run_stats(text, log=""):
+class _Args:
+    def __init__(self, json=False):
+        self.json = json
+
+
+def run_stats(text, log="", subs=None, as_json=False):
     with tempfile.TemporaryDirectory() as tmp:
         path = os.path.join(tmp, "CHECKLIST.md")
         with open(path, "w", encoding="utf-8") as f:
@@ -98,9 +103,14 @@ def run_stats(text, log=""):
         if log:
             with open(path + ".log", "w", encoding="utf-8") as f:
                 f.write(log)
+        if subs:
+            os.mkdir(os.path.join(tmp, "czechlist"))
+            for name, body in subs.items():
+                with open(os.path.join(tmp, "czechlist", name), "w", encoding="utf-8") as f:
+                    f.write(body)
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
-            CZ.cmd_stats(path, None)
+            CZ.cmd_stats(path, _Args(json=as_json))
         return buf.getvalue()
 
 
@@ -126,6 +136,40 @@ ok("spor dřív než otázka (naléhavost)", out.find("[D] T-006") < out.find("[
 out = run_stats(CLEAN)
 ok("čistý: nic nehoří", "nic nehoří" in out)
 ok("čistý: bez 🔥", "🔥" not in out)
+
+# ---- sekce v rozpadu ----
+out = run_stats(HOT)
+ok("rozpad po sekcích", "· Modul A" in out)
+
+# ---- subchecklisty [>↑]: počty i ohně z dětí ----
+SUB_PARENT = HOT.replace("- [ ] `T-002` Volná věc",
+                         "- [>↑] `T-002` Deštník do souboru")
+SUB_BODY = """<!-- lcl:v1 -->
+# T-002 — subchecklist
+
+## Meta
+- round: 1
+- next-id: T-002.3
+
+## Děti
+- [x] `T-002.1` hotové dítě
+  - proof: ok
+- [Q] `T-002.2` tázavé dítě
+  - questions: kolik přesně?
+"""
+out = run_stats(SUB_PARENT, subs={"T-002-destnik.md": SUB_BODY})
+ok("subchecklist v součtu (8+2=10)", "položky:  10" in out)
+ok("subchecklist vypsán", "↑ T-002 — czechlist/T-002-destnik.md" in out)
+ok("oheň z dítěte s původem", "[Q] T-002.2 (czechlist/T-002-destnik.md)" in out)
+ok("otázka dítěte v ohních", "kolik přesně?" in out)
+
+# ---- --json: stejná data strojově ----
+d = json.loads(run_stats(SUB_PARENT, subs={"T-002-destnik.md": SUB_BODY}, as_json=True))
+ok("json: total", d["total"] == 10)
+ok("json: subchecklists", len(d["subchecklists"]) == 1 and d["subchecklists"][0]["id"] == "T-002")
+ok("json: sections", any(s["name"] == "Modul A" for s in d["sections"]))
+ok("json: fires mají kind", {f["kind"] for f in d["fires"]} >= {"dispute", "question", "reported"})
+ok("json: lock null", d["lock"] is None)
 
 # ---- vypršelý zámek hoří ----
 stale = HOT.replace("- lock: none",
