@@ -127,6 +127,57 @@ def insert_item(text, section, block):
     return text[:hm.end()] + chunk + "\n" + text[end:]
 
 
+# --------- chybějící kostrové sekce: založ si ji sám (append-only, s kotvou) ---------
+# Kotva `<!-- @cz:slug -->` nad nadpisem je STABILNÍ adresa pro programové edity:
+# název sekce („## Log", „Deník") padá i do prózy a exact-match kotvení na něj je
+# dvojznačné. Marker se v próze nevyskytuje — agent cílí na něj, ne na nadpis.
+_SECTION_TPL = {
+    "Nahlášené": ("<!-- @cz:nahlasene -->\n## Nahlášené\n"
+                  "<!-- Vstup shora, NA OČÍCH. Píše člověk (i zvenku) nebo Synchronizátor "
+                  "(drift codebase).\n     1 řádek = 1 hlášení. Řeší Údržbář. -->\n"),
+    "Vyřešeno": ("<!-- @cz:vyreseno -->\n## Vyřešeno\n"
+                 "<!-- Údržbář sem píše, jak bylo hlášení vyřízeno a v jaké verzi. -->\n"),
+    "Deník": ("<!-- @cz:denik -->\n## Deník\n"
+              "<!-- VŽDY úplně na konci. Lidský, sdílený (lidé i agenti). Append-only.\n"
+              "     1 řádek = 1 note, formát  Autor: text. -->\n"),
+}
+# kam novou sekci položit: za první existující z řady (Deník má natvrdo konec souboru)
+_SECTION_AFTER = {"Nahlášené": ("Konvence", "Meta"), "Vyřešeno": ("Nahlášené", "Konvence", "Meta")}
+# konec těla sekce = další nadpis VČETNĚ případné @cz kotvy nad ním (nová sekce
+# se nesmí vklínit mezi kotvu a její nadpis)
+_NEXT_HDR_RE = re.compile(r"(?m)^(?:<!--\s*@cz:[a-z0-9-]+\s*-->\s*\n)?##\s")
+
+
+def ensure_section(text, header):
+    """Vrátí (text, založena?). Chybějící kostrovou sekci založí na konvenčním
+    místě — append-only, nic nepřepisuje. Cizí sekce zakládat neumí (jen kostrové)."""
+    if re.search(rf"(?m)^##\s+{re.escape(header)}\s*$", text):
+        return text, False
+    if header not in _SECTION_TPL:
+        die(f"sekce ## {header} v souboru není")
+    block = _SECTION_TPL[header]
+    if header == "Deník":
+        return text.rstrip("\n") + "\n\n" + block, True
+    at = None
+    for prev in _SECTION_AFTER[header]:
+        hm = re.search(rf"(?m)^##\s+{re.escape(prev)}\b.*$", text)
+        if hm:
+            nm = _NEXT_HDR_RE.search(text, hm.end())
+            at = nm.start() if nm else len(text)
+            break
+    if at is None:                      # žádná kotevní sekce → před první ## / na konec
+        nm = _NEXT_HDR_RE.search(text)
+        at = nm.start() if nm else len(text)
+    return text[:at].rstrip("\n") + "\n\n" + block + "\n" + text[at:].lstrip("\n"), True
+
+
+def _ensure_and_note(path, text, header):
+    text, created = ensure_section(text, header)
+    if created:
+        print(f"cz: sekce ## {header} v souboru nebyla — zakládám ji (s kotvou @cz)")
+    return text
+
+
 # --------- zapsat s realtime validací ---------
 def commit(path, text, changed="změna"):
     errs = R.lint(text, path)
@@ -280,7 +331,8 @@ def cmd_split(path, a):
 
 
 def cmd_report(path, a):
-    commit(path, append_to_section(R.read(path), "Nahlášené", f"- {a.text}"),
+    text = _ensure_and_note(path, R.read(path), "Nahlášené")
+    commit(path, append_to_section(text, "Nahlášené", f"- {a.text}"),
            "report → ## Nahlášené")
 
 
@@ -288,13 +340,15 @@ def cmd_resolve(path, a):
     line = f"- „{a.text}" + (f"\" → vyřešeno ve v{a.version}" if a.version else "\" → vyřešeno")
     if a.note: line += f", {a.note}"
     line += ". (Údržbář)"
-    commit(path, append_to_section(R.read(path), "Vyřešeno", line),
+    text = _ensure_and_note(path, R.read(path), "Vyřešeno")
+    commit(path, append_to_section(text, "Vyřešeno", line),
            "resolve → ## Vyřešeno")
 
 
 def cmd_diary(path, a):
     who = author(a)
-    commit(path, append_to_section(R.read(path), "Deník", f"{who}: {a.text}"),
+    text = _ensure_and_note(path, R.read(path), "Deník")
+    commit(path, append_to_section(text, "Deník", f"{who}: {a.text}"),
            "diary → ## Deník")
 
 
@@ -411,6 +465,7 @@ _SKELETON = """<!-- lcl:v1 -->
   Tenhle soubor založil `cz sync` jako kostru z auditu codebase — smyčka ji dopracuje.
 -->
 
+<!-- @cz:meta -->
 ## Meta
 - lang: {lang}
 - version: 0.1.0
@@ -418,6 +473,7 @@ _SKELETON = """<!-- lcl:v1 -->
 - next-id: T-004
 - lock: none
 
+<!-- @cz:konvence -->
 ## Konvence
 <!-- Kontrakt „jak se tu pracuje". NEOVĚŘUJE se (jako Invarianty), ale agenti ho ctí.
      `cz sync` předvyplnil z auditu git+codebase; tým dopíše zbytek (řádky s TODO).
@@ -426,15 +482,18 @@ _SKELETON = """<!-- lcl:v1 -->
 
 ---
 
+<!-- @cz:nahlasene -->
 ## Nahlášené
 <!-- Vstup shora, NA OČÍCH. Píše člověk (i zvenku) nebo Synchronizátor (drift codebase).
      1 řádek = 1 hlášení. Řeší Údržbář. -->
 
+<!-- @cz:vyreseno -->
 ## Vyřešeno
 <!-- Údržbář sem píše, jak bylo hlášení vyřízeno a v jaké verzi. -->
 
 ---
 
+<!-- @cz:audit -->
 ## Audit codebase
 > **Popis:** Bootstrap paměti projektu z existující codebase.
 >   Detekce: {langs_line}; git: {git}; {nfiles} souborů.{man_desc}
@@ -466,10 +525,12 @@ _SKELETON = """<!-- lcl:v1 -->
 
 ---
 
+<!-- @cz:archiv -->
 ## Archiv
 
 ---
 
+<!-- @cz:denik -->
 ## Deník
 <!-- VŽDY úplně na konci. Lidský, sdílený (lidé i agenti). Append-only.
      1 řádek = 1 note, formát  Autor: text. -->
