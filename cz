@@ -56,8 +56,10 @@ def author(a):
 
 # --------- textové operace nad checklistem ---------
 def item_block_span(text, id_):
-    # POZOR: [ \t]* (ne \s*), jinak by ^ chytlo i předchozí prázdný řádek
-    m = re.search(rf"(?m)^[ \t]*- \[.\] `{re.escape(id_)}`.*$", text)
+    # POZOR: [ \t]* (ne \s*), jinak by ^ chytlo i předchozí prázdný řádek.
+    # Stav se NESMÍ brát přes `.` — `[>↑]` je dvouznakový a tečka by ho minula
+    # (položka by „nešla najít"). Zdroj pravdy o markerech je R.STATE_ALT.
+    m = re.search(rf"(?m)^[ \t]*- \[(?:{R.STATE_ALT})\] `{re.escape(id_)}`.*$", text)
     if not m:
         return None
     rest = text[m.end():]
@@ -66,7 +68,9 @@ def item_block_span(text, id_):
 
 
 def set_state(block, new):
-    return re.sub(r"(?m)^([ \t]*- \[).(\] `)", rf"\g<1>{new}\g<2>", block, count=1)
+    # dtto: starý stav může být dvouznakový (`[>↑]`), nový taky
+    return re.sub(rf"(?m)^([ \t]*- \[)(?:{R.STATE_ALT})(\] `)",
+                  rf"\g<1>{new}\g<2>", block, count=1)
 
 
 def set_field(block, field, value):
@@ -125,12 +129,14 @@ def insert_item(text, section, block):
 
 # --------- zapsat s realtime validací ---------
 def commit(path, text, changed="změna"):
-    errs = R.lint(text)
+    errs = R.lint(text, path)
     if errs:
         print(f"cz: {changed} ZAMÍTNUTA — porušila by konvence:")
         for e in errs:
             print(f"   - {e}")
         sys.exit(1)
+    for w in R.lint_warnings(text, path):     # W-* neblokují zápis (SPEC § 5.3)
+        print(f"cz: ⚠ {w}")
     R.atomic_write(path, text)
     print(f"cz: OK ({changed})")
 
@@ -150,7 +156,9 @@ def _git_show(path, ref):
 
 def cmd_check(path, a):
     text = R.read(path)
-    errs = R.lint(text)
+    errs = R.lint(text, path)
+    warns = R.lint_warnings(text, path)
+    [print(f"⚠ {w}") for w in warns]            # W-* neshazují check (SPEC § 5.3)
     # --since: kontrola KOLA, ne jen souboru. `validate()` umí runner ve své
     # smyčce — jenže kdo pouští kola ručním spawnem agenta, ten skrz loop()
     # nejde a celá tahle síť (round +1, neměnná ID, append-only deník, visící
@@ -159,12 +167,14 @@ def cmd_check(path, a):
         before = _git_show(path, a.since)
         if before is None:
             die(f"`{a.since}` nejde přečíst (je to git repo? je {os.path.basename(path)} commitnutý?)")
-        errs += [f"[kolo] {e}" for e in R.validate(before, text)]
+        errs += [f"[kolo] {e}" for e in R.validate(before, text, path)]
     if errs:
         print(f"✘ {path}: {len(errs)} chyb:")
         [print(f"   - {e}") for e in errs]
         sys.exit(1)
-    print(f"✔ {path}: OK" + (f" (i jako kolo proti {a.since})" if getattr(a, "since", None) else ""))
+    print(f"✔ {path}: OK"
+          + (f" ({len(warns)} varování)" if warns else "")
+          + (f" (i jako kolo proti {a.since})" if getattr(a, "since", None) else ""))
 
 
 def cmd_next(path, a):
@@ -600,7 +610,8 @@ def cmd_sync(path, a):
 
 # --------- doctor: info o projektu + stav integrace czechlistu (read-only) ---------
 _STATE_NAME = {" ": "todo", "~": "rozpracováno", "x": "hotovo", "?": "ověří člověk",
-               "!": "blokováno", "Q": "otázka", "D": "spor", ">": "rozpad", "-": "zrušeno"}
+               "!": "blokováno", "Q": "otázka", "D": "spor", ">": "rozpad", "-": "zrušeno",
+               R.UMBRELLA_LINKED: "rozpad do souboru"}
 _FLOW_DOCS = {"DIARY.MD", "UKOLY.MD", "ÚKOLY.MD", "AGENTS.MD", "AGENT.MD", "TODO.MD",
               "TASKS.MD", "NOTES.MD", "CHANGELOG.MD"}
 
@@ -682,7 +693,7 @@ def _stat_blocks(text):
     """[(stav, id, název, celý blok), …] pro všechny položky (vč. archivovaných)."""
     out = []
     for block in re.split(r"(?=^\s*- \[)", text, flags=re.M):
-        m = re.match(r"^\s*- \[([ x~?!QD>\-])\]\s+`(T-\d+)`[ \t]*(.*)", block)
+        m = re.match(rf"^\s*- \[({R.STATE_ALT})\]\s+`({R.ID_PATTERN})`[ \t]*(.*)", block)
         if m:
             out.append((m.group(1), m.group(2), m.group(3).strip(), block))
     return out

@@ -29,13 +29,34 @@ import tempfile
 
 # Verze nástroje czechlist (runner + cz). Jediný zdroj pravdy pro `cz update`,
 # které podle ní pozná, jestli je v upstreamu novější vydání. Drž v souladu s git tagem vX.Y.Z.
-__version__ = "0.6.0"
+__version__ = "0.7.0"
 
 STALE_LOCK_MINUTES = 30
-ID_RE = re.compile(r"`(T-\d+)`")
-STATE_RE = re.compile(r"^\s*- \[([ x~?!QD>\-])\]\s", re.M)
-# stavy, které NEJSOU hotové a drží smyčku otevřenou ([>] = umbrella čeká na děti):
-OPEN_STATES = {" ", "~", "!", "Q", "D", ">"}
+# Jediný zdroj pravdy pro tvar ID položky: rodič `T-135`, dítě `T-135.1`, vnouče
+# `T-135.1.2` (§ 3.5 SPEC-linked-umbrella.md — dítě smí být samo deštníkem).
+# Kdo párování ID drží zvlášť jako holé `T-\d+`, tomu tečkovaný suffix zmizí a
+# blok položky přestane matchovat vůbec (T-202: `T-135.2 depends-on: T-135.1`
+# se nenašlo vůbec, takže `next_actionable` vrátilo falešný deadlock). Proto
+# se ID_PATTERN používá VŠUDE, kde se v souboru hledá/parsuje ID položky.
+ID_PATTERN = r"T-\d+(?:\.\d+)*"
+ID_RE = re.compile(rf"`({ID_PATTERN})`")
+
+# --- stavové markery -------------------------------------------------------- #
+# Stav NENÍ obecně jeden znak: `[>↑]` (linked umbrella, viz docs/design/SPEC-linked-umbrella.md)
+# je dvouznakový. Kdo si stav bere přes `\[.\]`, tiše ho přeskočí — proto se všude
+# používá STATE_ALT, ne tečka ani jednoznaková třída.
+UMBRELLA_LINKED = ">↑"          # [>↑] — děti jsou v czechlist/<id>.md
+# POZOR NA POŘADÍ: dvouznakový `>↑` MUSÍ být v alternaci první. Kdyby byl druhý,
+# jednoznakové `>` by ho sežralo a zbylé `↑]` by položku tiše vyhodilo z parsování.
+STATE_ALT = r">↑|[ x~?!QD>\-]"
+STATE_RE = re.compile(rf"^\s*- \[({STATE_ALT})\]\s", re.M)
+# stavy, které NEJSOU hotové a drží smyčku otevřenou ([>]/[>↑] = umbrella čeká na děti):
+OPEN_STATES = {" ", "~", "!", "Q", "D", ">", UMBRELLA_LINKED}
+
+# --- linked umbrella: rozlišení cesty (SPEC § 3 + Addendum A.2) ------------- #
+UMBRELLA_DIR = "czechlist"           # sourozenec kořenového CHECKLIST.md (§ 3.4)
+UMBRELLA_SEP = "-"                   # oddělovač slugu v názvu souboru (Addendum A.2)
+UMBRELLA_MAX_DEPTH = 8               # § 5.4 — konfigurovatelný strop rekurze
 
 
 # --------------------------------------------------------------------------- #
@@ -167,7 +188,7 @@ LOCK_RE = re.compile(r"(?m)^- lock:[ \t]*(.*)$")
 # Agent SMÍ mít mezery — dle §3.7 je identita model+nastavení („Opus 4.8
 # (effort: high)"), ne přezdívka. Proto `(.+?)`: nenasytně se roztáhne až
 # k ` since:`, takže jméno zůstane celé a razítko se neukousne do něj.
-LOCK_VAL_RE = re.compile(r"^(R\d+|T-\d+)@(.+?)(?:[ \t]+since:[ \t]*(\S+))?$")
+LOCK_VAL_RE = re.compile(rf"^(R\d+|{ID_PATTERN})@(.+?)(?:[ \t]+since:[ \t]*(\S+))?$")
 
 
 def lock_holder(text: str) -> tuple[str, str, str] | None:
@@ -239,12 +260,12 @@ def parse_items(text: str) -> list[tuple[str, str, list[str]]]:
     """Vrátí [(state, id, depends_on_ids), ...]."""
     items = []
     for block in re.split(r"(?=^\s*- \[)", text, flags=re.M):
-        m = re.match(r"^\s*- \[([ x~?!QD>\-])\]\s+`(T-\d+)`", block)
+        m = re.match(rf"^\s*- \[({STATE_ALT})\]\s+`({ID_PATTERN})`", block)
         if not m:
             continue
         state, id_ = m.group(1), m.group(2)
         dm = re.search(r"depends-on:[ \t]*(.*)", block)
-        deps = re.findall(r"T-\d+", dm.group(1)) if dm else []
+        deps = re.findall(ID_PATTERN, dm.group(1)) if dm else []
         items.append((state, id_, deps))
     return items
 
@@ -253,17 +274,21 @@ def parent_of(text: str) -> dict[str, str]:
     """id dítěte -> id rodiče (z pole parent:)."""
     out = {}
     for block in re.split(r"(?=^\s*- \[)", text, flags=re.M):
-        m = re.match(r"^\s*- \[[ x~?!QD>\-]\]\s+`(T-\d+)`", block)
+        m = re.match(rf"^\s*- \[(?:{STATE_ALT})\]\s+`({ID_PATTERN})`", block)
         if not m:
             continue
-        pm = re.search(r"parent:[ \t]*(T-\d+)", block)
+        pm = re.search(rf"parent:[ \t]*({ID_PATTERN})", block)
         if pm:
             out[m.group(1)] = pm.group(1)
     return out
 
 
 def closable_umbrellas(text: str) -> list[str]:
-    """[>] rodiče, jejichž všechny děti jsou [x] → dozrály ke sbalení v konsolidaci."""
+    """[>] rodiče, jejichž všechny děti jsou [x] → dozrály ke sbalení v konsolidaci.
+
+    Schválně JEN inline `[>]`: děti `[>↑]` leží v jiném souboru a SPEC § 5.5 zakazuje
+    načítat ho kvůli tomuhle předem (líné načítání). Rollup `[>↑]` je věc drill-downu.
+    """
     items = parse_items(text)
     state_by = {i: s for (s, i, _) in items}
     kids: dict[str, list[str]] = {}
@@ -312,7 +337,7 @@ def reopen_counts(log_text: str) -> dict[str, int]:
     counts: dict[str, int] = {}
     for line in log_text.splitlines():
         if line.strip().startswith("- R") and "REOPEN" in line:
-            for i in re.findall(r"T-\d+", line):
+            for i in re.findall(ID_PATTERN, line):
                 counts[i] = counts.get(i, 0) + 1
     return counts
 
@@ -339,7 +364,7 @@ def summarize_round(before: str, after: str) -> str:
     # reopen = položka opustila [x] zpět do práce; archivace [x]→[-] NENÍ reopen
     reopened = [i for i in sa if sb.get(i) == "x" and sa[i] not in ("x", "-")]
     done = [i for i in sa if sa[i] == "x" and sb.get(i) != "x"]
-    split = [i for i in sa if sa[i] == ">" and sb.get(i) != ">"]
+    split = [i for i in sa if sa[i] in (">", UMBRELLA_LINKED) and sb.get(i) != sa[i]]
     added = [i for i in sa if i not in sb]
     parts = []
     if reopened: parts.append("REOPEN " + ",".join(reopened))
@@ -445,7 +470,7 @@ def _item_field_errors(text: str) -> list[str]:
             if not re.search(r"dispute:[ \t]*(\S.*)", block):
                 errs.append("[D] bez dispute")
         if re.match(r"^\s*- \[>\]", block):
-            if not re.search(r"split-into:[ \t]*T-\d+", block):
+            if not re.search(rf"split-into:[ \t]*{ID_PATTERN}", block):
                 errs.append("[>] bez split-into (rozpad musí uvést děti)")
     return errs
 
@@ -462,6 +487,139 @@ def _lock_errors(text: str) -> list[str]:
     if state_by[h[0]] != "~":
         return [f"lock visí na {h[0]}, která už není [~] → patří 'lock: none'"]
     return []
+
+
+# --------------------------------------------------------------------------- #
+#  Linked umbrella [>↑] — rozlišení cesty, existence cíle, cykly
+#  (docs/design/SPEC-linked-umbrella.md § 3, § 5 a Addendum A)
+# --------------------------------------------------------------------------- #
+def umbrella_items(text: str) -> list[tuple[str | None, str]]:
+    """[(id|None, začátek řádku)] pro položky se stavem [>↑].
+
+    Id se bere z backticků obecně (`[^`]+`), ne přes ID_RE — dítě `T-019.1` smí být
+    samo deštníkem (§ 3.5: strom napříč soubory), a hlavně: položka BEZ id se sem
+    musí dostat taky, jinak by E-UMBRELLA-NO-ID nikdy nenastal.
+    """
+    out: list[tuple[str | None, str]] = []
+    for block in re.split(r"(?=^\s*- \[)", text, flags=re.M):
+        m = re.match(rf"^\s*- \[{UMBRELLA_LINKED}\]\s*(.*)", block)
+        if not m:
+            continue
+        head = m.group(1).strip()
+        im = re.match(r"`([^`]+)`", head)
+        out.append((im.group(1) if im else None, head[:60]))
+    return out
+
+
+def umbrella_root(path: str) -> str:
+    """Kořen projektu pro rozlišení cesty (§ 3.4): adresář kořenového CHECKLIST.md.
+
+    Když se lintuje SÁM subchecklist (`cz -f czechlist/T-019-….md check`), leží soubor
+    už uvnitř `czechlist/` — kořen je o patro výš, jinak by se hledalo v neexistujícím
+    `czechlist/czechlist/`. Soubory jsou v `czechlist/` ploché (§ 3.3), takže stačí
+    jedno patro.
+    """
+    d = os.path.dirname(os.path.abspath(path)) or "."
+    return (os.path.dirname(d) or ".") if os.path.basename(d) == UMBRELLA_DIR else d
+
+
+def umbrella_candidates(id_: str, root: str) -> list[str]:
+    """Soubory, které pro `id` přicházejí v úvahu — § 3.2 + Addendum A.2.
+
+    Pořadí vzorů: `czechlist/<id>.md`, teprve pak `czechlist/<id>-*.md`. Přesná shoda
+    vyhrává, takže existence slugované varianty vedle ní není spor (A.2 „první, který
+    odpovídá"); nejednoznačnost může vzniknout jen mezi slugovanými.
+
+    POZOR (A.2): vzor `<id>-*` NESMÍ chytit děti. Drží to jediná věc — oddělovač dětí
+    je TEČKA (`T-019.1`), kdežto slug se lepí POMLČKOU (`T-019-neco`). Kdyby se ID dětí
+    kdy přepsala na pomlčku, tenhle výběr se rozbije TIŠE (deštník ukáže na dítě).
+    Hlídá to test/czechlist/test_umbrella.py.
+    """
+    czdir = os.path.join(root, UMBRELLA_DIR)
+    try:
+        names = sorted(os.listdir(czdir))
+    except OSError:
+        return []
+    exact = id_ + ".md"
+    if exact in names:
+        return [exact]
+    pref = id_ + UMBRELLA_SEP
+    return [n for n in names if n.startswith(pref) and n.endswith(".md")]
+
+
+def umbrella_target(id_: str, root: str) -> str | None:
+    """Cesta k cílovému souboru, nebo None (chybí / je nejednoznačný)."""
+    cands = umbrella_candidates(id_, root)
+    return os.path.join(root, UMBRELLA_DIR, cands[0]) if len(cands) == 1 else None
+
+
+def _umbrella_link_errors(text: str, path: str | None) -> list[str]:
+    """§ 5.2 + A.3 — blokující nálezy u [>↑]. Bez `path` jen textové (NO-ID)."""
+    errs: list[str] = []
+    root = umbrella_root(path) if path else None
+    for id_, head in umbrella_items(text):
+        if not id_:
+            errs.append(f"E-UMBRELLA-NO-ID: [>↑] bez id → {head}")
+            continue
+        if root is None:
+            continue
+        cands = umbrella_candidates(id_, root)
+        if len(cands) > 1:
+            errs.append(f"E-UMBRELLA-AMBIGUOUS: {id_} — víc souborů odpovídá vzoru: "
+                        f"{', '.join(cands)}")
+    return errs
+
+
+def _umbrella_link_warnings(text: str, path: str | None) -> list[str]:
+    """§ 5.3 — chybějící cíl je VAROVÁNÍ, ne chyba: kořen se zpracuje dál."""
+    if not path:
+        return []
+    root = umbrella_root(path)
+    out = []
+    for id_, _head in umbrella_items(text):
+        if id_ and not umbrella_candidates(id_, root):
+            out.append(f"W-UMBRELLA-MISSING: {id_} — {UMBRELLA_DIR}/{id_}.md "
+                       f"(ani {id_}-*.md) neexistuje")
+    return out
+
+
+def _umbrella_cycle_errors(path: str) -> list[str]:
+    """§ 5.4 — graf odkazů mezi soubory musí být acyklický.
+
+    DFS po skutečně rozlišených cílech. Načítá se jen to, co je na cestě (§ 5.5 mluví
+    o líném načítání pro report; cyklus jinak než průchodem zjistit nejde).
+    """
+    root = umbrella_root(path)
+    errs: list[str] = []
+    done: set[str] = set()          # už kompletně prošlé (nemá smysl znovu)
+
+    def walk(p: str, stack: list[str]) -> None:
+        real = os.path.realpath(p)
+        if real in stack:           # zpětná hrana = cyklus
+            loop = stack[stack.index(real):] + [real]
+            errs.append("E-UMBRELLA-CYCLE: " +
+                        " → ".join(os.path.relpath(x, root) for x in loop))
+            return
+        if real in done:
+            return
+        if len(stack) >= UMBRELLA_MAX_DEPTH:
+            errs.append(f"E-UMBRELLA-CYCLE: překročena hloubka {UMBRELLA_MAX_DEPTH} "
+                        f"u {os.path.relpath(real, root)}")
+            return
+        try:
+            body = read(p)
+        except OSError:
+            return
+        for id_, _head in umbrella_items(body):
+            if not id_:
+                continue
+            tgt = umbrella_target(id_, root)
+            if tgt:
+                walk(tgt, stack + [real])
+        done.add(real)
+
+    walk(path, [])
+    return sorted(set(errs))
 
 
 def _umbrella_errors(text: str) -> list[str]:
@@ -482,8 +640,14 @@ def _umbrella_errors(text: str) -> list[str]:
 # --------------------------------------------------------------------------- #
 #  lint — statická kontrola JEDNOHO souboru (pro CI / PR / cz check)
 # --------------------------------------------------------------------------- #
-def lint(text: str) -> list[str]:
+def lint(text: str, path: str | None = None) -> list[str]:
+    """Blokující nálezy. `path` je volitelný — teprve s ním jdou kontroly, které
+    sahají na disk (rozlišení cíle [>↑], cykly mezi soubory). Bez něj zůstává lint
+    čistě textový (zpětná kompatibilita: `lint(text)` funguje dál)."""
     errs = _item_field_errors(text) + _umbrella_errors(text) + _lock_errors(text)
+    errs += _umbrella_link_errors(text, path)
+    if path and umbrella_items(text):
+        errs += _umbrella_cycle_errors(path)
     # duplicitní ID
     ids = [i for (_, i, _) in parse_items(text)]
     dupes = sorted({i for i in ids if ids.count(i) > 1})
@@ -500,13 +664,20 @@ def lint(text: str) -> list[str]:
     return errs
 
 
+def lint_warnings(text: str, path: str | None = None) -> list[str]:
+    """Neblokující nálezy (W-*). Drží se stranou od lint(), aby `cz check` a zápis
+    kvůli varování nespadly — SPEC § 5.3 chce u chybějícího cíle varování, ne chybu."""
+    return _umbrella_link_warnings(text, path)
+
+
 # --------------------------------------------------------------------------- #
 #  Validace po kole — runner odmítne nekonzistentní zápis
 # --------------------------------------------------------------------------- #
-def validate(before: str, after: str) -> list[str]:
+def validate(before: str, after: str, path: str | None = None) -> list[str]:
     errs: list[str] = []
     errs += _item_field_errors(after)
     errs += _umbrella_errors(after)
+    errs += _umbrella_link_errors(after, path)
 
     # 2) ID jsou neměnná (žádné nesmí zmizet)
     lost = set(item_ids(before)) - set(item_ids(after))
@@ -645,7 +816,7 @@ def marked_parallel(text: str) -> set[str]:
     """ID položek, které už nesou neprázdný `parallel-with:` (označil je Paralelizér)."""
     out: set[str] = set()
     for block in re.split(r"(?=^\s*- \[)", text, flags=re.M):
-        m = re.match(r"^\s*- \[[ x~?!QD>\-]\]\s+`(T-\d+)`", block)
+        m = re.match(rf"^\s*- \[(?:{STATE_ALT})\]\s+`({ID_PATTERN})`", block)
         if m and PARALLEL_RE.search(block):
             out.add(m.group(1))
     return out
@@ -660,7 +831,7 @@ def local_ok_items(text: str) -> set[str]:
     Launcher je pak pustí lokálně (Ollama…) místo placeného modelu. Viz SPEC §3.7."""
     out: set[str] = set()
     for block in re.split(r"(?=^\s*- \[)", text, flags=re.M):
-        m = re.match(r"^\s*- \[[ x~?!QD>\-]\]\s+`(T-\d+)`", block)
+        m = re.match(rf"^\s*- \[(?:{STATE_ALT})\]\s+`({ID_PATTERN})`", block)
         if m and LOCAL_OK_RE.search(block):
             out.add(m.group(1))
     return out
@@ -891,7 +1062,7 @@ def loop(path: str, call_agent, max_rounds: int, guard: "LoopGuard | None" = Non
             role = role_for_round(text, next_round, phase, cadence)
             prompt = build_prompt(text, agent_name, role=role, root=root)
             new_text = call_agent(prompt)
-            errs = validate(text, new_text)
+            errs = validate(text, new_text, path)
             if errs:
                 print(f"✘ Kolo {next_round} odmítnuto:")
                 for e in errs:
@@ -936,7 +1107,10 @@ def main() -> None:
 
     # --check: lint jednoho souboru, exit 1 při chybě (vhodné do CI)
     if a.check:
-        errs = lint(read(a.checklist))
+        body = read(a.checklist)
+        errs = lint(body, a.checklist)
+        for w in lint_warnings(body, a.checklist):
+            print(f"⚠ {w}")            # W-* neshazují check (SPEC § 5.3)
         if errs:
             print(f"✘ {a.checklist}: {len(errs)} chyb formátu/konvence:")
             for e in errs:
