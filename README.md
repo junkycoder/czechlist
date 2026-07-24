@@ -94,7 +94,8 @@ hotovo.
 `[ ]` todo · `[~]` rozpracováno · `[x]` hotovo (proof) · `[?]` hotovo, ověří
 člověk (verify) · `[!]` blokováno (blocker) · `[Q]` otázka(y) (questions) ·
 `[D]` spor o zadání (dispute) · `[>]` rozpadnuto na děti (split-into) ·
-`[-]` zrušeno/sloučeno.
+`[>↑]` rozpadnuto do souboru (linked umbrella, děti v `czechlist/<id>.md` —
+viz `docs/design/SPEC-linked-umbrella.md`) · `[-]` zrušeno/sloučeno.
 
 </details>
 
@@ -114,10 +115,15 @@ python3 cz sync
 python3 cz doctor
 
 # 1d) před callem: stav checklistu jedním pohledem + co hoří
-#     (spory, otázky, hlášení, blokace, verify, vypršelý zámek, thrash, drift)
+#     (spory, otázky, hlášení, blokace, verify, vypršelý zámek, thrash, drift;
+#      počítá i subchecklisty [>↑]; --json pro orchestrátor)
 python3 cz stats
 
-# 1e) v cizím repu, kam ses czechlist zkopíroval: aktualizuj NÁSTROJ na novější vydání
+# 1e) audit a log bez čtení mega-souboru: poslední uzavřená položka / posledních N kol
+python3 cz last
+python3 cz log --tail 10
+
+# 1f) v cizím repu, kam ses czechlist zkopíroval: aktualizuj NÁSTROJ na novější vydání
 #     (stáhne cz + runner.py z upstreamu; --check jen zjistí, --ref přišpendlí verzi)
 python3 cz update
 
@@ -146,7 +152,7 @@ Obě běží přes skutečný `runner.py`, takže zároveň ověřují validaci 
 
 ```
 runner.py                 model-agnostický runner (smyčka + validace + fail-fast + --check lint)
-cz                        CLI pro lidský vstup s realtime validací (vč. `cz sync`/`cz doctor`/`cz stats`)
+cz                        CLI pro lidský vstup s realtime validací (vč. `cz sync`/`cz doctor`/`cz stats`/`cz log`/`cz last`)
 CHECKLIST.template.md      prázdná šablona k okamžitému použití
 LICENSE                    MIT
 .env.local.example         vzor pro tokeny (zkopíruj na .env.local, negituje se)
