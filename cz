@@ -188,14 +188,39 @@ def cmd_next(path, a):
 
 
 def cmd_add(path, a):
-    text = R.read(path)
-    nid, text = bump_next_id(text)
-    block = (f"- [ ] `{nid}` {a.name}\n"
-             f"  - why: {a.why or '—'}\n"
-             f"  - depends-on: {a.dep or '—'}\n"
-             f"  - proof:")
-    text = insert_item(text, a.section, block)
-    commit(path, text, f"add {nid}")
+    """Přidání položky bezpečné vůči běžícímu kolu. Živý zámek = odmítni (--force
+    přebije); ID se rezervuje „zapiš a ověř" smyčkou — kdo prohraje souběh, čte
+    znovu a bere si další ID, místo aby ho tiše zdvojil (viz take_lock v runneru)."""
+    last_msg = ""
+    for _ in range(3):
+        text = R.read(path)
+        h = R.lock_holder(text)
+        if h and not R.lock_is_stale(h) and not getattr(a, "force", False):
+            die(f"kolo právě běží — zámek {h[0]}@{h[1]}"
+                + (f" since: {h[2]}" if h[2] else "")
+                + ". Přidávej mezi koly, nebo vědomě přebij: --force")
+        nid, ntext = bump_next_id(text)
+        block = (f"- [ ] `{nid}` {a.name}\n"
+                 f"  - why: {a.why or '—'}\n"
+                 f"  - depends-on: {a.dep or '—'}\n"
+                 f"  - proof:")
+        ntext = insert_item(ntext, a.section, block)
+        errs = R.lint(ntext, path)
+        if errs:
+            print(f"cz: add {nid} ZAMÍTNUT — porušil by konvence:")
+            [print(f"   - {e}") for e in errs]
+            sys.exit(1)
+        if R.read(path) != text:          # někdo psal pod rukama → celé znovu
+            last_msg = "soubor se změnil pod rukama"
+            continue
+        R.atomic_write(path, ntext)
+        if f"`{nid}`" in R.read(path):    # zapiš a ověř — vidím se po zápisu?
+            for w in R.lint_warnings(ntext, path):
+                print(f"cz: ⚠ {w}")
+            print(f"cz: OK (add {nid})")
+            return
+        last_msg = f"zápis {nid} přepsal souběžný zapisovač"
+    die(f"add se 3× nepovedl ({last_msg}) — běží kolo? Zkus po jeho konci.")
 
 
 def cmd_done(path, a):
@@ -1080,6 +1105,8 @@ def main():
     sub.add_parser("next")
     s = sub.add_parser("add"); s.add_argument("name"); s.add_argument("-s", "--section", required=True)
     s.add_argument("--why"); s.add_argument("--dep")
+    s.add_argument("--force", action="store_true",
+                   help="přidej i přes živý zámek kola (vědomé riziko kolize)")
     s = sub.add_parser("done"); s.add_argument("id"); s.add_argument("--proof", required=True)
     s = sub.add_parser("block"); s.add_argument("id"); s.add_argument("--blocker", required=True)
     s = sub.add_parser("ask"); s.add_argument("id"); s.add_argument("-q", action="append", required=True)
