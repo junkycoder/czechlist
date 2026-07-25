@@ -27,11 +27,36 @@ import subprocess
 import sys
 import tempfile
 
+# Verze nástroje czechlist (runner + cz). Jediný zdroj pravdy pro `cz update`,
+# které podle ní pozná, jestli je v upstreamu novější vydání. Drž v souladu s git tagem vX.Y.Z.
+__version__ = "0.8.0"
+
 STALE_LOCK_MINUTES = 30
-ID_RE = re.compile(r"`(T-\d+)`")
-STATE_RE = re.compile(r"^\s*- \[([ x~?!QD>\-])\]\s", re.M)
-# stavy, které NEJSOU hotové a drží smyčku otevřenou ([>] = umbrella čeká na děti):
-OPEN_STATES = {" ", "~", "!", "Q", "D", ">"}
+# Jediný zdroj pravdy pro tvar ID položky: rodič `T-135`, dítě `T-135.1`, vnouče
+# `T-135.1.2` (§ 3.5 SPEC-linked-umbrella.md — dítě smí být samo deštníkem).
+# Kdo párování ID drží zvlášť jako holé `T-\d+`, tomu tečkovaný suffix zmizí a
+# blok položky přestane matchovat vůbec (T-202: `T-135.2 depends-on: T-135.1`
+# se nenašlo vůbec, takže `next_actionable` vrátilo falešný deadlock). Proto
+# se ID_PATTERN používá VŠUDE, kde se v souboru hledá/parsuje ID položky.
+ID_PATTERN = r"T-\d+(?:\.\d+)*"
+ID_RE = re.compile(rf"`({ID_PATTERN})`")
+
+# --- stavové markery -------------------------------------------------------- #
+# Stav NENÍ obecně jeden znak: `[>↑]` (linked umbrella, viz docs/design/SPEC-linked-umbrella.md)
+# je dvouznakový. Kdo si stav bere přes `\[.\]`, tiše ho přeskočí — proto se všude
+# používá STATE_ALT, ne tečka ani jednoznaková třída.
+UMBRELLA_LINKED = ">↑"          # [>↑] — děti jsou v czechlist/<id>.md
+# POZOR NA POŘADÍ: dvouznakový `>↑` MUSÍ být v alternaci první. Kdyby byl druhý,
+# jednoznakové `>` by ho sežralo a zbylé `↑]` by položku tiše vyhodilo z parsování.
+STATE_ALT = r">↑|[ x~?!QD>\-]"
+STATE_RE = re.compile(rf"^\s*- \[({STATE_ALT})\]\s", re.M)
+# stavy, které NEJSOU hotové a drží smyčku otevřenou ([>]/[>↑] = umbrella čeká na děti):
+OPEN_STATES = {" ", "~", "!", "Q", "D", ">", UMBRELLA_LINKED}
+
+# --- linked umbrella: rozlišení cesty (SPEC § 3 + Addendum A.2) ------------- #
+UMBRELLA_DIR = "czechlist"           # sourozenec kořenového CHECKLIST.md (§ 3.4)
+UMBRELLA_SEP = "-"                   # oddělovač slugu v názvu souboru (Addendum A.2)
+UMBRELLA_MAX_DEPTH = 8               # § 5.4 — konfigurovatelný strop rekurze
 
 
 # --------------------------------------------------------------------------- #
@@ -144,18 +169,103 @@ def reclaim_stale_locks(text: str) -> str:
 
 
 # --------------------------------------------------------------------------- #
+#  Zámek kola — bere ho TEN, KDO KOLO POUŠTÍ, ne agent
+#
+#  Proč launcher: agent nepozná, že je sám. Než dočte a vybere úkol (krok 3),
+#  uběhnou minuty, po které soubor tvrdí `lock: none` — a druhé kolo si v tom
+#  okně přečte totéž, zauditovaje totéž a sáhne po téže položce. Launcher je
+#  jediný serializační bod, který o souběhu ví. Je to týž důvod, proč číslo
+#  kola přiděluje launcher a ne agent.
+#
+#  POCTIVĚ: tohle NENÍ mutex. Zámek zapsaný do souboru, který chrání, si nejde
+#  vzít atomicky — dva souběžní přečtou `none` a oba zapíšou. Proto „zapiš a
+#  ověř": po zápisu čteme zpět a kdo tam nevidí sebe, couvne. Dva se tím
+#  spolehlivě shodnou na jednom vítězi, ale je to dohoda vymáhaná zápisem.
+#  Skutečnou pojistkou zůstává, že zámek po STALE_LOCK_MINUTES vyprší.
+# --------------------------------------------------------------------------- #
+LOCK_RE = re.compile(r"(?m)^- lock:[ \t]*(.*)$")
+# `R11@Agent #031 Fable 5 since: 2026-07-16T16:50:00Z` | `T-050@#031` | `none`
+# Agent SMÍ mít mezery — dle §3.7 je identita model+nastavení („Opus 4.8
+# (effort: high)"), ne přezdívka. Proto `(.+?)`: nenasytně se roztáhne až
+# k ` since:`, takže jméno zůstane celé a razítko se neukousne do něj.
+LOCK_VAL_RE = re.compile(rf"^(R\d+|{ID_PATTERN})@(.+?)(?:[ \t]+since:[ \t]*(\S+))?$")
+
+
+def lock_holder(text: str) -> tuple[str, str, str] | None:
+    """Vrátí (cíl, agent, since) živého zámku, nebo None když je volno."""
+    m = LOCK_RE.search(text)
+    if not m:
+        return None
+    val = m.group(1).strip()
+    if not val or val == "none":
+        return None
+    v = LOCK_VAL_RE.match(val)
+    if not v:
+        return None
+    return (v.group(1), v.group(2), v.group(3) or "")
+
+
+def lock_is_stale(holder: tuple[str, str, str] | None, now: dt.datetime | None = None) -> bool:
+    """Zámek bez `since:` NENÍ stárnoucí (neumíme ho datovat → nechme ho být)."""
+    if not holder or not holder[2]:
+        return False
+    now = now or dt.datetime.now(dt.timezone.utc)
+    try:
+        t = dt.datetime.fromisoformat(holder[2].replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    return (now - t).total_seconds() > STALE_LOCK_MINUTES * 60
+
+
+def set_lock(text: str, value: str) -> str:
+    """Přepíše `- lock:` v Meta. `value` je 'none' nebo 'R11@#031 since: …'."""
+    if LOCK_RE.search(text):
+        return LOCK_RE.sub(lambda _: f"- lock: {value}", text, count=1)
+    # Meta bez pole `lock:` — doplň ho za `- round:`, ať má soubor kam zamykat
+    return re.sub(r"(?m)^(- round:.*)$", rf"\1\n- lock: {value}", text, count=1)
+
+
+def take_lock(path: str, target: str, agent: str) -> tuple[bool, str]:
+    """Vezmi zámek pro `target` (R11 nebo T-050) jménem `agent`.
+    Vrací (uspěl, zpráva). Kdo drží cizí ŽIVÝ zámek, ten vyhrává — my couvneme."""
+    text = read(path)
+    holder = lock_holder(text)
+    if holder and holder[1] != agent and not lock_is_stale(holder):
+        return False, (f"zámek drží {holder[1]} na {holder[0]}"
+                       + (f" od {holder[2]}" if holder[2] else "") + " → kolo nepouštím")
+    if holder and lock_is_stale(holder):
+        print(f"⚠ zámek {holder[0]}@{holder[1]} je starší než {STALE_LOCK_MINUTES} min → přebírám")
+    stamp = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+    atomic_write(path, set_lock(text, f"{target}@{agent} since: {stamp}"))
+    # zapiš a ověř: kdo se po zápisu nevidí, prohrál souběh a couvá
+    won = lock_holder(read(path))
+    if not won or won[1] != agent:
+        return False, f"souběh: zámek mezitím vzal {won[1] if won else '?'} → couvám"
+    return True, f"zámek {target}@{agent}"
+
+
+def release_lock(path: str, agent: str) -> None:
+    """Uvolni zámek, ale JEN když je náš (cizí kolo nerozbíjej)."""
+    text = read(path)
+    holder = lock_holder(text)
+    if holder and holder[1] != agent:
+        return
+    atomic_write(path, set_lock(text, "none"))
+
+
+# --------------------------------------------------------------------------- #
 #  Parsování položek (stav, ID, závislosti) + fail-fast stopka
 # --------------------------------------------------------------------------- #
 def parse_items(text: str) -> list[tuple[str, str, list[str]]]:
     """Vrátí [(state, id, depends_on_ids), ...]."""
     items = []
     for block in re.split(r"(?=^\s*- \[)", text, flags=re.M):
-        m = re.match(r"^\s*- \[([ x~?!QD>\-])\]\s+`(T-\d+)`", block)
+        m = re.match(rf"^\s*- \[({STATE_ALT})\]\s+`({ID_PATTERN})`", block)
         if not m:
             continue
         state, id_ = m.group(1), m.group(2)
         dm = re.search(r"depends-on:[ \t]*(.*)", block)
-        deps = re.findall(r"T-\d+", dm.group(1)) if dm else []
+        deps = re.findall(ID_PATTERN, dm.group(1)) if dm else []
         items.append((state, id_, deps))
     return items
 
@@ -164,17 +274,21 @@ def parent_of(text: str) -> dict[str, str]:
     """id dítěte -> id rodiče (z pole parent:)."""
     out = {}
     for block in re.split(r"(?=^\s*- \[)", text, flags=re.M):
-        m = re.match(r"^\s*- \[[ x~?!QD>\-]\]\s+`(T-\d+)`", block)
+        m = re.match(rf"^\s*- \[(?:{STATE_ALT})\]\s+`({ID_PATTERN})`", block)
         if not m:
             continue
-        pm = re.search(r"parent:[ \t]*(T-\d+)", block)
+        pm = re.search(rf"parent:[ \t]*({ID_PATTERN})", block)
         if pm:
             out[m.group(1)] = pm.group(1)
     return out
 
 
 def closable_umbrellas(text: str) -> list[str]:
-    """[>] rodiče, jejichž všechny děti jsou [x] → dozrály ke sbalení v konsolidaci."""
+    """[>] rodiče, jejichž všechny děti jsou [x] → dozrály ke sbalení v konsolidaci.
+
+    Schválně JEN inline `[>]`: děti `[>↑]` leží v jiném souboru a SPEC § 5.5 zakazuje
+    načítat ho kvůli tomuhle předem (líné načítání). Rollup `[>↑]` je věc drill-downu.
+    """
     items = parse_items(text)
     state_by = {i: s for (s, i, _) in items}
     kids: dict[str, list[str]] = {}
@@ -200,6 +314,15 @@ def next_actionable(text: str) -> str | None:
     return None
 
 
+def actionable_frontier(text: str) -> list[str]:
+    """VŠECHNY [ ] se splněnými depends-on (ne jen první jako next_actionable).
+    Šířka fronty = kolik úkolů by teoreticky šlo posouvat souběžně. Runner sám
+    z toho nic nespouští — je to podklad pro Paralelizéra (viz níže)."""
+    done = done_ids(text)
+    return [i for (s, i, deps) in parse_items(text)
+            if s == " " and all(d in done for d in deps)]
+
+
 def state_signature(text: str) -> frozenset:
     """Otisk stavů všech položek (bez logu). Když se mezi koly nezmění = stagnace."""
     return frozenset((i, s) for (s, i, _) in parse_items(text))
@@ -214,7 +337,7 @@ def reopen_counts(log_text: str) -> dict[str, int]:
     counts: dict[str, int] = {}
     for line in log_text.splitlines():
         if line.strip().startswith("- R") and "REOPEN" in line:
-            for i in re.findall(r"T-\d+", line):
+            for i in re.findall(ID_PATTERN, line):
                 counts[i] = counts.get(i, 0) + 1
     return counts
 
@@ -241,7 +364,7 @@ def summarize_round(before: str, after: str) -> str:
     # reopen = položka opustila [x] zpět do práce; archivace [x]→[-] NENÍ reopen
     reopened = [i for i in sa if sb.get(i) == "x" and sa[i] not in ("x", "-")]
     done = [i for i in sa if sa[i] == "x" and sb.get(i) != "x"]
-    split = [i for i in sa if sa[i] == ">" and sb.get(i) != ">"]
+    split = [i for i in sa if sa[i] in (">", UMBRELLA_LINKED) and sb.get(i) != sa[i]]
     added = [i for i in sa if i not in sb]
     parts = []
     if reopened: parts.append("REOPEN " + ",".join(reopened))
@@ -347,9 +470,156 @@ def _item_field_errors(text: str) -> list[str]:
             if not re.search(r"dispute:[ \t]*(\S.*)", block):
                 errs.append("[D] bez dispute")
         if re.match(r"^\s*- \[>\]", block):
-            if not re.search(r"split-into:[ \t]*T-\d+", block):
+            if not re.search(rf"split-into:[ \t]*{ID_PATTERN}", block):
                 errs.append("[>] bez split-into (rozpad musí uvést děti)")
     return errs
+
+
+def _lock_errors(text: str) -> list[str]:
+    """Zámek na položce, která už není `[~]`, je lež v souboru — kdykoli, i za
+    běhu kola. Zámek KOLA (`R11@…`) se tu nehlásí: ten jen znamená, že se pracuje."""
+    h = lock_holder(text)
+    if not h or not h[0].startswith("T-"):
+        return []
+    state_by = {i: s for (s, i, _d) in parse_items(text)}
+    if h[0] not in state_by:
+        return [f"lock ukazuje na neexistující položku {h[0]}"]
+    if state_by[h[0]] != "~":
+        return [f"lock visí na {h[0]}, která už není [~] → patří 'lock: none'"]
+    return []
+
+
+# --------------------------------------------------------------------------- #
+#  Linked umbrella [>↑] — rozlišení cesty, existence cíle, cykly
+#  (docs/design/SPEC-linked-umbrella.md § 3, § 5 a Addendum A)
+# --------------------------------------------------------------------------- #
+def umbrella_items(text: str) -> list[tuple[str | None, str]]:
+    """[(id|None, začátek řádku)] pro položky se stavem [>↑].
+
+    Id se bere z backticků obecně (`[^`]+`), ne přes ID_RE — dítě `T-019.1` smí být
+    samo deštníkem (§ 3.5: strom napříč soubory), a hlavně: položka BEZ id se sem
+    musí dostat taky, jinak by E-UMBRELLA-NO-ID nikdy nenastal.
+    """
+    out: list[tuple[str | None, str]] = []
+    for block in re.split(r"(?=^\s*- \[)", text, flags=re.M):
+        m = re.match(rf"^\s*- \[{UMBRELLA_LINKED}\]\s*(.*)", block)
+        if not m:
+            continue
+        head = m.group(1).strip()
+        im = re.match(r"`([^`]+)`", head)
+        out.append((im.group(1) if im else None, head[:60]))
+    return out
+
+
+def umbrella_root(path: str) -> str:
+    """Kořen projektu pro rozlišení cesty (§ 3.4): adresář kořenového CHECKLIST.md.
+
+    Když se lintuje SÁM subchecklist (`cz -f czechlist/T-019-….md check`), leží soubor
+    už uvnitř `czechlist/` — kořen je o patro výš, jinak by se hledalo v neexistujícím
+    `czechlist/czechlist/`. Soubory jsou v `czechlist/` ploché (§ 3.3), takže stačí
+    jedno patro.
+    """
+    d = os.path.dirname(os.path.abspath(path)) or "."
+    return (os.path.dirname(d) or ".") if os.path.basename(d) == UMBRELLA_DIR else d
+
+
+def umbrella_candidates(id_: str, root: str) -> list[str]:
+    """Soubory, které pro `id` přicházejí v úvahu — § 3.2 + Addendum A.2.
+
+    Pořadí vzorů: `czechlist/<id>.md`, teprve pak `czechlist/<id>-*.md`. Přesná shoda
+    vyhrává, takže existence slugované varianty vedle ní není spor (A.2 „první, který
+    odpovídá"); nejednoznačnost může vzniknout jen mezi slugovanými.
+
+    POZOR (A.2): vzor `<id>-*` NESMÍ chytit děti. Drží to jediná věc — oddělovač dětí
+    je TEČKA (`T-019.1`), kdežto slug se lepí POMLČKOU (`T-019-neco`). Kdyby se ID dětí
+    kdy přepsala na pomlčku, tenhle výběr se rozbije TIŠE (deštník ukáže na dítě).
+    Hlídá to test/czechlist/test_umbrella.py.
+    """
+    czdir = os.path.join(root, UMBRELLA_DIR)
+    try:
+        names = sorted(os.listdir(czdir))
+    except OSError:
+        return []
+    exact = id_ + ".md"
+    if exact in names:
+        return [exact]
+    pref = id_ + UMBRELLA_SEP
+    return [n for n in names if n.startswith(pref) and n.endswith(".md")]
+
+
+def umbrella_target(id_: str, root: str) -> str | None:
+    """Cesta k cílovému souboru, nebo None (chybí / je nejednoznačný)."""
+    cands = umbrella_candidates(id_, root)
+    return os.path.join(root, UMBRELLA_DIR, cands[0]) if len(cands) == 1 else None
+
+
+def _umbrella_link_errors(text: str, path: str | None) -> list[str]:
+    """§ 5.2 + A.3 — blokující nálezy u [>↑]. Bez `path` jen textové (NO-ID)."""
+    errs: list[str] = []
+    root = umbrella_root(path) if path else None
+    for id_, head in umbrella_items(text):
+        if not id_:
+            errs.append(f"E-UMBRELLA-NO-ID: [>↑] bez id → {head}")
+            continue
+        if root is None:
+            continue
+        cands = umbrella_candidates(id_, root)
+        if len(cands) > 1:
+            errs.append(f"E-UMBRELLA-AMBIGUOUS: {id_} — víc souborů odpovídá vzoru: "
+                        f"{', '.join(cands)}")
+    return errs
+
+
+def _umbrella_link_warnings(text: str, path: str | None) -> list[str]:
+    """§ 5.3 — chybějící cíl je VAROVÁNÍ, ne chyba: kořen se zpracuje dál."""
+    if not path:
+        return []
+    root = umbrella_root(path)
+    out = []
+    for id_, _head in umbrella_items(text):
+        if id_ and not umbrella_candidates(id_, root):
+            out.append(f"W-UMBRELLA-MISSING: {id_} — {UMBRELLA_DIR}/{id_}.md "
+                       f"(ani {id_}-*.md) neexistuje")
+    return out
+
+
+def _umbrella_cycle_errors(path: str) -> list[str]:
+    """§ 5.4 — graf odkazů mezi soubory musí být acyklický.
+
+    DFS po skutečně rozlišených cílech. Načítá se jen to, co je na cestě (§ 5.5 mluví
+    o líném načítání pro report; cyklus jinak než průchodem zjistit nejde).
+    """
+    root = umbrella_root(path)
+    errs: list[str] = []
+    done: set[str] = set()          # už kompletně prošlé (nemá smysl znovu)
+
+    def walk(p: str, stack: list[str]) -> None:
+        real = os.path.realpath(p)
+        if real in stack:           # zpětná hrana = cyklus
+            loop = stack[stack.index(real):] + [real]
+            errs.append("E-UMBRELLA-CYCLE: " +
+                        " → ".join(os.path.relpath(x, root) for x in loop))
+            return
+        if real in done:
+            return
+        if len(stack) >= UMBRELLA_MAX_DEPTH:
+            errs.append(f"E-UMBRELLA-CYCLE: překročena hloubka {UMBRELLA_MAX_DEPTH} "
+                        f"u {os.path.relpath(real, root)}")
+            return
+        try:
+            body = read(p)
+        except OSError:
+            return
+        for id_, _head in umbrella_items(body):
+            if not id_:
+                continue
+            tgt = umbrella_target(id_, root)
+            if tgt:
+                walk(tgt, stack + [real])
+        done.add(real)
+
+    walk(path, [])
+    return sorted(set(errs))
 
 
 def _umbrella_errors(text: str) -> list[str]:
@@ -370,8 +640,14 @@ def _umbrella_errors(text: str) -> list[str]:
 # --------------------------------------------------------------------------- #
 #  lint — statická kontrola JEDNOHO souboru (pro CI / PR / cz check)
 # --------------------------------------------------------------------------- #
-def lint(text: str) -> list[str]:
-    errs = _item_field_errors(text) + _umbrella_errors(text)
+def lint(text: str, path: str | None = None) -> list[str]:
+    """Blokující nálezy. `path` je volitelný — teprve s ním jdou kontroly, které
+    sahají na disk (rozlišení cíle [>↑], cykly mezi soubory). Bez něj zůstává lint
+    čistě textový (zpětná kompatibilita: `lint(text)` funguje dál)."""
+    errs = _item_field_errors(text) + _umbrella_errors(text) + _lock_errors(text)
+    errs += _umbrella_link_errors(text, path)
+    if path and umbrella_items(text):
+        errs += _umbrella_cycle_errors(path)
     # duplicitní ID
     ids = [i for (_, i, _) in parse_items(text)]
     dupes = sorted({i for i in ids if ids.count(i) > 1})
@@ -388,13 +664,93 @@ def lint(text: str) -> list[str]:
     return errs
 
 
+FILE_WARN_BYTES = 256 * 1024      # nad tímhle soubor nejde načíst nástroji s limitem
+LOG_LINE_WARN_BYTES = 1024        # „terse" = 1 KRÁTKÝ řádek/kolo
+
+
+def _hygiene_warnings(text: str) -> list[str]:
+    """Soubor dusící sám sebe: velikost a kilobajtové řádky ## Log. Varovat průběžně —
+    řez (Log/Archiv ven, velké úkoly do [>↑]) je levný teď, drahý po roce (viz R63)."""
+    out = []
+    nbytes = len(text.encode("utf-8"))
+    if nbytes > FILE_WARN_BYTES:
+        out.append(f"W-FILE-SIZE: soubor má {nbytes // 1024} KB (> {FILE_WARN_BYTES // 1024} KB) "
+                   f"— nástroje s limitem ho nenačtou celý; řež ## Log/## Archiv, velké úkoly do [>↑]")
+    longs = [l for l in log_lines(text) if len(l.encode("utf-8")) > LOG_LINE_WARN_BYTES]
+    if longs:
+        out.append(f"W-LOG-LINE: {len(longs)}× řádek ## Log přes {LOG_LINE_WARN_BYTES} B "
+                   f"— terse = 1 krátký řádek/kolo; detail patří do commitu, ne do Logu")
+    return out
+
+
+ARTIFACT_RE = re.compile(r"(?m)^[ \t]*- artifact:[ \t]*(\S.*)$")
+_COMMIT_PROOF_RE = re.compile(r"`[^`\n]*[0-9a-f]{7,40}[^`\n]*`")
+
+
+def _artifact_warnings(text: str, path: str | None) -> list[str]:
+    """Proof, jehož artefakt žije MIMO git, tiše stárne (mBlue: schéma Atelonu i hotový
+    ETL skript zmizely při úklidu disku a [x] zůstal formálně platný, fakticky
+    neověřitelný — přišlo se na to o 50 kol později). Konvence: pole `artifact:`
+    říká, kde artefakt fyzicky žije; tady se hlídá, že tam pořád je."""
+    if not path:
+        return []
+    root = umbrella_root(path)
+    out = []
+    for block in re.split(r"(?=^\s*- \[)", text, flags=re.M):
+        m = re.match(rf"^\s*- \[(?:{STATE_ALT})\]\s+`({ID_PATTERN})`", block)
+        am = ARTIFACT_RE.search(block) if m else None
+        if not am:
+            continue
+        p = am.group(1).strip().strip("`").split()[0].strip("`")
+        if not (os.path.exists(os.path.join(root, os.path.expanduser(p)))
+                or os.path.exists(os.path.expanduser(p))):
+            out.append(f"W-ARTIFACT-MISSING: {m.group(1)} — artefakt „{p}\" neexistuje "
+                       f"(proof mimo git zestárl; obnov ho, nebo položku reopeni)")
+    return out
+
+
+def _collapse_warnings(text: str) -> list[str]:
+    """Sbalení [x] do <details> smí jen s commit-proofem: commit přežije, kdežto
+    sbalená analýza/měření je nenávratně pryč (mBlue R63). Ostatní krať na místě."""
+    out = []
+    for dm in re.finditer(r"<details[^>]*>(.*?)</details>", text, re.S):
+        for block in re.split(r"(?=^\s*- \[)", dm.group(1), flags=re.M):
+            m = re.match(rf"^\s*- \[x\]\s+`({ID_PATTERN})`", block)
+            if m and not _COMMIT_PROOF_RE.search(block):
+                out.append(f"W-COLLAPSE-NO-COMMIT: {m.group(1)} sbalený v <details> bez "
+                           f"commit-proofu — sbalením se důkaz ztrácí; rozbal, nebo doplň commit")
+    return out
+
+
+def _log_dual_warnings(text: str, path: str | None) -> list[str]:
+    """## Log v souboru + <basename>_LOG.md vedle sebe = dva logy, z nichž jeden lže
+    tichým vynecháním (mBlue: CHECKLIST_LOG.md se přestal dohánět u R37). Vyber jeden."""
+    if not path or not re.search(r"(?m)^##\s+Log\s*$", text):
+        return []
+    d = os.path.dirname(os.path.abspath(path)) or "."
+    twin = os.path.join(d, os.path.splitext(os.path.basename(path))[0] + "_LOG.md")
+    if os.path.exists(twin):
+        return [f"W-LOG-DUAL: ## Log v souboru i {os.path.basename(twin)} vedle sebe — "
+                f"dva logy, jeden lže tichým vynecháním; vyber jeden a druhý smaž/archivuj"]
+    return []
+
+
+def lint_warnings(text: str, path: str | None = None) -> list[str]:
+    """Neblokující nálezy (W-*). Drží se stranou od lint(), aby `cz check` a zápis
+    kvůli varování nespadly — SPEC § 5.3 chce u chybějícího cíle varování, ne chybu."""
+    return (_umbrella_link_warnings(text, path) + _hygiene_warnings(text)
+            + _artifact_warnings(text, path) + _collapse_warnings(text)
+            + _log_dual_warnings(text, path))
+
+
 # --------------------------------------------------------------------------- #
 #  Validace po kole — runner odmítne nekonzistentní zápis
 # --------------------------------------------------------------------------- #
-def validate(before: str, after: str) -> list[str]:
+def validate(before: str, after: str, path: str | None = None) -> list[str]:
     errs: list[str] = []
     errs += _item_field_errors(after)
     errs += _umbrella_errors(after)
+    errs += _umbrella_link_errors(after, path)
 
     # 2) ID jsou neměnná (žádné nesmí zmizet)
     lost = set(item_ids(before)) - set(item_ids(after))
@@ -411,26 +767,300 @@ def validate(before: str, after: str) -> list[str]:
     if get_round(after) != get_round(before) + 1:
         errs.append("round se nezvýšil přesně o 1")
 
+    # 5) zámek nesmí po kole viset. Kolo skončilo → `lock: none`; jinak stojí
+    #    další kolo 30 minut, než vyprší — stopka, kterou nikdo nezadal.
+    errs += _lock_errors(after)
+    h = lock_holder(after)
+    if h and h[0].startswith("R"):
+        errs.append(f"lock zůstal na kole {h[0]} → kolo skončilo, patří 'lock: none'")
+
     return errs
 
 
 # --------------------------------------------------------------------------- #
-#  Prompt pro agenta (viz 05_AGENT_PROMPT.md pro plné znění)
+#  Role a fázový rozvrh — runner přiřazuje roli kola DETERMINISTICKY
+#  (žádná náhoda; vzorec je předpověditelný). Kadence se mění s fází projektu.
 # --------------------------------------------------------------------------- #
-def build_prompt(text: str, agent_name: str, consolidate: bool = False) -> str:
+ROLES = ("stavitel", "cistic", "radic", "synchronizator", "udrzbar", "paralelizer")
+
+# kadence periodických rolí podle fáze: {fáze: {role: každých N kol}}
+# mladý projekt = častější sync/úklid; zralý = řidší (frontier se mění pomaleji).
+# Paralelizér je záměrná VÝJIMKA z toho vzorce: nejhustší v `active`, ne v
+# bootstrapu — paralelizace se řídí ŠÍŘKOU fronty, ne mládím projektu. V bootstrapu
+# je položek málo (není co míjet), ve zralém je fronta úzká; v aktivní fázi je
+# nejširší, takže je co paralelizovat.
+PHASE_CADENCE = {
+    "bootstrap": {"synchronizator": 4, "cistic": 3, "radic": 6, "paralelizer": 9},
+    "active":    {"synchronizator": 8, "cistic": 5, "radic": 7, "paralelizer": 4},
+    "mature":    {"synchronizator": 12, "cistic": 8, "radic": 10, "paralelizer": 9},
+}
+# priorita při kolizi kadence (jedno kolo = jedna role); Stavitel je default.
+# Paralelizér je poslední: jen plánuje/značí, nikdy neukradne kolo důležitější roli.
+ROLE_PRIORITY = ("udrzbar", "synchronizator", "cistic", "radic", "paralelizer")
+
+
+# --------------------------------------------------------------------------- #
+#  Model-tier politika — KTERÝ model na kterou roli (doporučení, ne příkaz)
+#
+#  Runner je model-agnostický: `call_agent` je jediný bod závislý na modelu, takže
+#  runner model NEPŘEPÍNÁ — jen DOPORUČÍ tier. Routování je věc leada (launcheru):
+#  lead je líný (drahý model drží, jen když s ním owner mluví), ale kolo pustí na
+#  tom, co runner doporučí. Filozofie: nejdražší mozek jen tam, kde je fakt potřeba;
+#  bulk grunt práce levně; kde je čas (noční běh), šetři ještě víc (`economy`).
+#
+#  Tier je stabilní abstrakce; mapa tier→model je JEDINÝ knob — přeřaď modely tady
+#  a logika se nemění (kdybys řadil Fable nad Opus, přehodíš dva řádky). Identita
+#  agenta stejně nese reálný model (§3.7), takže co levný model utáhl a co ne je
+#  vidět v historii — a podle toho jde politiku ladit.
+# --------------------------------------------------------------------------- #
+MODEL_TIER = {
+    "top":    "Opus 4.8",    # lead + epic — nejvíc kapacity, vyvolává se vzácně
+    "strong": "Fable 5",     # speciální (údržbové) role — chytré, ale efektivní/rychlé
+    "base":   "Sonnet 5",    # běžné kolo (Stavitel) — výchozí dělník
+    "cheap":  "Haiku 4.5",   # úsporný fallback pro noční/bezobslužné běhy
+    "local":  "lokální runtime (Ollama)",  # mechanická práce zdarma na vlastním stroji
+}
+# Pozn.: `local` je tier PER-ÚKOL, ne per-role — vybírá ho launcher pro položky
+# označené `local-ok:` (Paralelizér doložil, že jdou delegovat lokálně). model_for_role
+# ho proto nevrací; kdo umí lokálně, řekne to položka. Viz `local_ok_items` a SPEC §3.7.
+# role → tier. Stavitel je `base` (v úsporném režimu klesá na `cheap`); údržbové
+# role jsou `strong` — je jich málo a chceš je ostré, tak se NEekonomizují. Lead a
+# úkoly typu `epic` řeší launcher zvlášť (tier `top`) — nejsou to kola runneru.
+ROLE_TIER = {
+    "stavitel":       "base",
+    "cistic":         "strong",
+    "radic":          "strong",
+    "synchronizator": "strong",
+    "udrzbar":        "strong",
+    "paralelizer":    "strong",
+}
+
+
+def model_for_role(role: str, economy: bool = False) -> str:
+    """Doporučený model pro roli. `economy=True` (noční / bezobslužný běh, kde je
+    čas a záleží na tokenech) srazí jen běžné kolo o tier níž (base→cheap); údržbové
+    role zůstávají `strong` (jsou vzácné, chceš je ostré). Lead/epic řeší launcher."""
+    tier = ROLE_TIER.get(role, "base")
+    if economy and tier == "base":
+        tier = "cheap"
+    return MODEL_TIER[tier]
+
+
+def project_phase(text: str) -> str:
+    """Fáze projektu — řídí hustotu údržbových rolí. Meta `- phase:` má přednost."""
+    m = re.search(r"(?m)^- phase:\s*(bootstrap|active|mature)\b", text)
+    if m:
+        return m.group(1)
+    items = parse_items(text)
+    n = len(items)
+    if get_round(text) <= 3 or n == 0:
+        return "bootstrap"
+    done = sum(1 for (s, _i, _d) in items if s == "x")
+    if done / n >= 0.7 and get_round(text) >= 12:
+        return "mature"
+    return "active"
+
+
+def reported_open(text: str) -> bool:
+    """Má ## Nahlášené nevyřízené hlášení? (řádek '- ' pod hlavičkou sekce)"""
+    m = re.search(r"(?m)^##\s+Nahlášené\s*$", text)
+    if not m:
+        return False
+    rest = text[m.end():]
+    nm = re.search(r"(?m)^##\s+\S", rest)
+    body = rest[:nm.start()] if nm else rest
+    return any(l.strip().startswith("- ") for l in body.splitlines())
+
+
+# --------------------------------------------------------------------------- #
+#  Paralelizér — najde a označí souběžně spustitelné úkoly (pole `parallel-with:`)
+#
+#  LCL jede DEFAULTNĚ serialově (jedno kolo = jeden úkol) a to je bezpečné: zámek
+#  kola serializuje. Některé [ ] jsou ale prokazatelně nezávislé (disjunktní
+#  moduly/soubory, žádný depends-on ani sdílený stav) a smějí běžet vedle sebe.
+#  Paralelizér je NAJDE a OZNAČÍ; skutečné souběžné spouštění N proudů je věc
+#  launcheru/leada (viz SPEC §7) — runner sám zůstává jednoproudý. Značka nese
+#  stopu (důvod + R<n>) jako povýšený invariant a храповик ji smí zúžit/sundat.
+# --------------------------------------------------------------------------- #
+PARALLEL_RE = re.compile(r"parallel-with:[ \t]*(\S.*)")  # nutně NEPRÁZDNÁ hodnota
+
+
+def marked_parallel(text: str) -> set[str]:
+    """ID položek, které už nesou neprázdný `parallel-with:` (označil je Paralelizér)."""
+    out: set[str] = set()
+    for block in re.split(r"(?=^\s*- \[)", text, flags=re.M):
+        m = re.match(rf"^\s*- \[(?:{STATE_ALT})\]\s+`({ID_PATTERN})`", block)
+        if m and PARALLEL_RE.search(block):
+            out.add(m.group(1))
+    return out
+
+
+LOCAL_OK_RE = re.compile(r"local-ok:[ \t]*(\S.*)")  # nutně NEPRÁZDNÁ hodnota (proof)
+
+
+def local_ok_items(text: str) -> set[str]:
+    """ID položek s neprázdným `local-ok:` — Paralelizér doložil, že je lze delegovat
+    na lokální runtime (mechanická práce: dlouhé průchody, překlady, formátování).
+    Launcher je pak pustí lokálně (Ollama…) místo placeného modelu. Viz SPEC §3.7."""
+    out: set[str] = set()
+    for block in re.split(r"(?=^\s*- \[)", text, flags=re.M):
+        m = re.match(rf"^\s*- \[(?:{STATE_ALT})\]\s+`({ID_PATTERN})`", block)
+        if m and LOCAL_OK_RE.search(block):
+            out.add(m.group(1))
+    return out
+
+
+def parallel_frontier(text: str) -> list[str]:
+    """Souběžně splnitelné [ ], které Paralelizér ZATÍM neoznačil. Prázdné = nic
+    k práci: jediná splnitelná položka se nemá s čím míjet, serializace je správná."""
+    front = actionable_frontier(text)
+    if len(front) < 2:
+        return []
+    marked = marked_parallel(text)
+    return [i for i in front if i not in marked]
+
+
+def parallel_worth_it(text: str) -> bool:
+    """Má vůbec smysl pouštět Paralelizéra? ≥2 souběžně splnitelné [ ] a aspoň
+    jedna ještě neoznačená. Když ne, role se přeskočí a kolo dělá Stavitel."""
+    return bool(parallel_frontier(text))
+
+
+def parallel_hint(text: str) -> str:
+    """Lehká nápověda pro Paralelizéra: které [ ] jsou zrovna souběžně splnitelné
+    a ještě neoznačené. NENÍ rozhodnutí — disjunktnost (moduly/soubory/stav) si
+    agent prověří sám, přesně jako Synchronizátor prověřuje svou nápovědu."""
+    front = parallel_frontier(text)
+    if len(front) < 2:
+        return ""
+    return ("souběžně splnitelné a zatím neoznačené [ ]: " + ", ".join(front)
+            + " — prověř, které jsou vzájemně nezávislé (disjunktní moduly/soubory, "
+              "žádný depends-on ani sdílený stav mezi nimi)")
+
+
+def role_for_round(text: str, round_no: int, phase: str | None = None,
+                   cadence: dict | None = None) -> str:
+    """Deterministicky vybere roli pro kolo. Eventové role přebíjejí rozvrh."""
+    phase = phase or project_phase(text)
+    cad = cadence if cadence is not None else PHASE_CADENCE.get(phase, PHASE_CADENCE["active"])
+    # eventové role (přebíjejí periodický rozvrh)
+    if reported_open(text):
+        return "udrzbar"           # most k lidem: čeká nevyřízené hlášení
+    if closable_umbrellas(text):
+        return "cistic"            # dozrál hotový podstrom ke sbalení
+    # periodické role dle kadence; při kolizi rozhoduje priorita
+    for role in ROLE_PRIORITY:
+        n = cad.get(role)
+        if n and round_no % n == 0:
+            if role == "paralelizer" and not parallel_worth_it(text):
+                continue           # úzká fronta / vše označené → nech běžet Stavitele
+            return role
+    return "stavitel"
+
+
+_SKIP_DIRS = {"__pycache__", "node_modules", "vendor", "dist", "build",
+              "target", "venv", ".venv", ".git"}
+
+
+def codebase_hint(root: str, text: str) -> str:
+    """Lehká nápověda pro Synchronizátora: co v codebase je a checklist možná
+    nezachytil. NENÍ plný audit — pár faktů, zbytek si agent prověří sám."""
+    hints = []
     try:
-        instructions = read(os.path.join(os.path.dirname(__file__), "05_AGENT_PROMPT.md"))
+        tops = [n for n in sorted(os.listdir(root))
+                if os.path.isdir(os.path.join(root, n))
+                and not n.startswith(".") and n not in _SKIP_DIRS]
+        miss = [d + "/" for d in tops if not re.search(rf"\b{re.escape(d)}\b", text)]
+        if miss:
+            hints.append("top-level moduly možná nezachycené: " + ", ".join(miss))
     except OSError:
-        instructions = "Postupuj podle 6 kroků smyčky. Vrať CELÝ upravený soubor."
-    mode = ""
-    if consolidate:
-        closable = closable_umbrellas(text)
-        mode = ("\n>>> KONSOLIDAČNÍ KOLO <<< Neposouvej feature. Ukliď: slouč "
-                "duplicity (→ [-] 'merged into'), povyš zralé checky na invarianty, "
-                "sbal hotové podstromy (" + (", ".join(closable) or "žádný zrovna") +
-                ") do rodiče [x] a děti do ## Archiv, prořež mrtvé položky.\n")
+        pass
+    if os.path.isdir(os.path.join(root, ".git")):
+        try:
+            last = subprocess.run(["git", "-C", root, "log", "-i", "-E",
+                                   "--grep=lcl:|czechlist", "-1", "--format=%H"],
+                                  capture_output=True, text=True).stdout.strip()
+            if last:
+                c = subprocess.run(["git", "-C", root, "rev-list", "--count",
+                                    f"{last}..HEAD"], capture_output=True, text=True).stdout.strip()
+                if c.isdigit() and int(c) > 0:
+                    hints.append(f"{c} commitů od posledního lcl kola (kód se hnul)")
+        except OSError:
+            pass
+    return "; ".join(hints)
+
+
+# --------------------------------------------------------------------------- #
+#  Prompt pro agenta (viz docs/AGENT_PROMPT.md pro plné znění)
+# --------------------------------------------------------------------------- #
+# Roli-specifický režim kola. Stavitel = běžné kolo (6 kroků), bez extra módu.
+_ROLE_MODE = {
+    "cistic": (">>> ÚDRŽBOVÉ KOLO — ČISTIČ <<< Neposouvej feature. Ukliď OBSAH: slouč "
+               "duplicity (→ [-] 'merged into'), povyš zralé checky na invarianty, sbal "
+               "hotové podstromy ({closable}) do rodiče [x] (s integračním důkazem) a děti "
+               "do ## Archiv, prořež mrtvé položky na [-]."),
+    "radic": (">>> ÚDRŽBOVÉ KOLO — ŘADIČ <<< Neposouvej feature, NEMĚŇ obsah ani stavy. Jen "
+              "přerovnej aktivní položky uvnitř sekcí, aby pořadí = priorita: závislosti a "
+              "odblokovávače nahoru, vyšší prio: napřed, stárnoucí bublají. Sekce nepřehazuj."),
+    "synchronizator": (">>> SYNCHRONIZAČNÍ KOLO <<< Neposouvej feature. Srovnej checklist s "
+                       "AKTUÁLNÍ codebase (prověř `ls`/`git log`/`grep`). {hint}Drobnost "
+                       "(nepokrytý modul/oblast) → přidej [ ] položku (why: objeveno "
+                       "Synchronizátorem). Větší/riskantní drift (checklist odkazuje zmizelý/"
+                       "přejmenovaný kód, breaking) → řádek do ## Nahlášené pro člověka. Nemaž "
+                       "cizí práci — jen přidávej/znač (ráčna). Zapiš do deníku, cos srovnal."),
+    "udrzbar": (">>> ÚDRŽBÁŘSKÉ KOLO <<< Neposouvej feature. Jsi lead pod člověkem: přejmi "
+                "hlášení z ## Nahlášené (oprav rovnou, nebo rozbij na položky s notes: a prio:), "
+                "po vyřízení přesuň shrnutí do ## Vyřešeno s version. Do ## Deníku reflektuj "
+                "rozpor mezi původním plánem a realitou."),
+    "paralelizer": (">>> PARALELIZAČNÍ KOLO <<< Neposouvej feature, NEMĚŇ stavy ani cizí "
+                    "obsah. LCL jede defaultně serialově a to je bezpečné; ty najdi [ ] úkoly, "
+                    "které jde bez rizika řešit SOUBĚŽNĚ (vedle sebe nebo vedle běžné feature), "
+                    "a označ je polem `parallel-with:`. {hint}Bezpečně souběžné = disjunktní "
+                    "moduly/soubory a žádný depends-on ani sdílený stav mezi nimi; disjunktnost "
+                    "prověř sám (co který úkol reálně mění). Značky: `any` (vůči čemukoli, "
+                    "izolovaný modul), `T-0xx, T-0yy` (vůči konkrétním), nebo typ/sekce "
+                    "(`docs`, `tests`). Ke značce VŽDY stopa `(důvod, R<n>)` jako u invariantu "
+                    "— храповик, pozdější audit ji smí zúžit nebo sundat, když souběh reálně "
+                    "koliduje. KDYŽ SI NEJSI JISTÝ, NEOZNAČUJ: falešné `parallel-with: any` je "
+                    "horší než serializace (dva agenti sáhnou na totéž). Kde souběhu brání jen "
+                    "zapletení, smíš strukturu POUPRAVIT tak, aby souběh šel: vytáhnout sdílený "
+                    "předpoklad do explicitního depends-on (pak jsou sourozenci nezávislí), nebo "
+                    "klobouk rozbíječe a oddělit nezávislou část. Riskantní přestavbu nedělej "
+                    "naslepo — řádek do ## Nahlášené. Nemaž cizí práci. "
+                    "LOKÁLNÍ DELEGACE: kde je úkol mechanický (dlouhý průchod, překlad z EN, "
+                    "formátování), ověř a dolož, že ho zvládne lokální runtime (Ollama…), a "
+                    "označ ho `local-ok: <proof>` — launcher ho pak pustí lokálně zdarma místo "
+                    "placeného modelu. NA KONCI: dej do ## Nahlášené jedno DOPORUČENÍ, co by "
+                    "budoucí souběh nejvíc odemklo (např. rozdělit T-040, sdílený util blokuje "
+                    "3 sourozence) — návrh ke schválení leadem/ownerem, ne příkaz. "
+                    "Zapiš do deníku, cos označil/umožnil/doporučil."),
+}
+
+
+def build_prompt(text: str, agent_name: str, role: str = "stavitel",
+                 root: str = ".") -> str:
+    here = os.path.dirname(os.path.abspath(__file__))
+    instructions = "Postupuj podle 6 kroků smyčky. Vrať CELÝ upravený soubor."
+    for cand in (os.path.join(here, "docs", "AGENT_PROMPT.md"),
+                 os.path.join(here, "AGENT_PROMPT.md")):
+        try:
+            instructions = read(cand)
+            break
+        except OSError:
+            continue
+    brief = _ROLE_MODE.get(role, "")
+    if role == "cistic":
+        brief = brief.format(closable=", ".join(closable_umbrellas(text)) or "žádný zrovna")
+    elif role == "synchronizator":
+        h = codebase_hint(root, text)
+        brief = brief.format(hint=(f"Nápověda runneru: {h}. " if h else ""))
+    elif role == "paralelizer":
+        h = parallel_hint(text)
+        brief = brief.format(hint=(f"Nápověda runneru: {h}. " if h else ""))
+    mode = f"\n{brief}\n" if brief else ""
     return (
         f"{instructions}\n{mode}\n"
+        f"Tvá role v tomto kole: {role.upper()}\n"
         f"Tvé jméno v tomto kole: {agent_name}\n"
         f"Aktuální čas (UTC): {dt.datetime.now(dt.timezone.utc).isoformat()}\n\n"
         f"=== ZAČÁTEK CHECKLIST.md ===\n{text}\n=== KONEC CHECKLIST.md ===\n"
@@ -469,8 +1099,10 @@ def agent_cmd(cmd: str):
 #  Smyčka
 # --------------------------------------------------------------------------- #
 def loop(path: str, call_agent, max_rounds: int, guard: "LoopGuard | None" = None,
-         consolidate_every: int = 0) -> None:
+         consolidate_every: int = 0, phase_override: str | None = None,
+         economy: bool = False) -> None:
     guard = guard or LoopGuard()
+    root = os.path.dirname(os.path.abspath(path)) or "."
     for i in range(max_rounds):
         text = read(path)
 
@@ -482,25 +1114,44 @@ def loop(path: str, call_agent, max_rounds: int, guard: "LoopGuard | None" = Non
 
         text = reclaim_stale_locks(text)
         agent_name = f"agent-{chr(ord('a') + i % 26)}"
-        # konsolidační kolo: periodicky, nebo když dozrál hotový podstrom ke sbalení
         next_round = get_round(text) + 1
-        do_consolidate = bool(
-            (consolidate_every and next_round % consolidate_every == 0)
-            or closable_umbrellas(text)
-        )
-        prompt = build_prompt(text, agent_name, consolidate=do_consolidate)
-        new_text = call_agent(prompt)
-        errs = validate(text, new_text)
-        if errs:
-            print(f"✘ Kolo {get_round(text)+1} odmítnuto:")
-            for e in errs:
-                print(f"   - {e}")
-            print("   Soubor neuložen. Oprav agenta / zásah člověka.")
+
+        # ZÁMEK BERU TEĎ — před promptem i před voláním agenta. Agent tak čte
+        # soubor, který už je zamčený na jeho jméno, a nikdo mu do něj nesáhne
+        # od první vteřiny. Cizí živý zámek = konec (fail cheap, nula tokenů).
+        ok, msg = take_lock(path, f"R{next_round}", agent_name)
+        if not ok:
+            print(f"⛔ {msg}")
             return
-        atomic_write(path, new_text)
+        text = read(path)  # znovu: v souboru je teď náš zámek, agent ho musí vidět
+
+        try:
+            # role kola dle fázového rozvrhu (deterministicky). --consolidate-every
+            # zůstává jako override kadence Čističe.
+            phase = phase_override or project_phase(text)
+            cadence = dict(PHASE_CADENCE.get(phase, PHASE_CADENCE["active"]))
+            if consolidate_every:
+                cadence["cistic"] = consolidate_every
+            role = role_for_round(text, next_round, phase, cadence)
+            prompt = build_prompt(text, agent_name, role=role, root=root)
+            new_text = call_agent(prompt)
+            errs = validate(text, new_text, path)
+            if errs:
+                print(f"✘ Kolo {next_round} odmítnuto:")
+                for e in errs:
+                    print(f"   - {e}")
+                print("   Soubor neuložen. Oprav agenta / zásah člověka.")
+                return
+            atomic_write(path, new_text)
+        finally:
+            # Ať kolo dopadne jakkoli (i výjimkou z agenta), zámek po sobě uklidím.
+            # Jinak projekt stojí 30 minut, než vyprší — stopka, kterou nikdo nezadal.
+            release_lock(path, agent_name)
+
         append_log(path, get_round(new_text), agent_name, text, new_text)  # sidecar log
         git_commit(path, get_round(new_text))
-        print(f"✔ Kolo {get_round(new_text)} zapsáno ({agent_name}).")
+        print(f"✔ Kolo {get_round(new_text)} zapsáno ({agent_name}, role {role}, "
+              f"fáze {phase}, doporučený model {model_for_role(role, economy)}).")
     print(f"⛔ rozpočet: dosažen limit {max_rounds} kol.")
 
 
@@ -517,14 +1168,22 @@ def main() -> None:
     p.add_argument("--qd-patience", type=int, default=2,
                    help="stop, když [Q]/[D] zůstane nezodpovězená víc než N kol")
     p.add_argument("--consolidate-every", type=int, default=0,
-                   help="každých N kol udělej konsolidační kolo (0 = jen když dozraje podstrom)")
+                   help="override kadence Čističe: každých N kol (0 = dle fáze / dozrálý podstrom)")
+    p.add_argument("--phase", choices=["auto", "bootstrap", "active", "mature"], default="auto",
+                   help="fáze projektu (auto = odvodí z round+položek; řídí kadenci rolí)")
+    p.add_argument("--economy", action="store_true",
+                   help="úsporný režim (noční/bezobslužný běh): sráží běžné kolo o tier "
+                        "níž (Stavitel base→cheap); údržbové role a lead/epic beze změny")
     p.add_argument("--check", action="store_true",
                    help="jen statická validace souboru (pro CI/PR); nic nespouští")
     a = p.parse_args()
 
     # --check: lint jednoho souboru, exit 1 při chybě (vhodné do CI)
     if a.check:
-        errs = lint(read(a.checklist))
+        body = read(a.checklist)
+        errs = lint(body, a.checklist)
+        for w in lint_warnings(body, a.checklist):
+            print(f"⚠ {w}")            # W-* neshazují check (SPEC § 5.3)
         if errs:
             print(f"✘ {a.checklist}: {len(errs)} chyb formátu/konvence:")
             for e in errs:
@@ -542,7 +1201,8 @@ def main() -> None:
 
     guard = LoopGuard(stall=a.stall, max_reopens=a.max_reopens,
                       qd_patience=a.qd_patience)
-    loop(a.checklist, backend, a.rounds, guard, consolidate_every=a.consolidate_every)
+    loop(a.checklist, backend, a.rounds, guard, consolidate_every=a.consolidate_every,
+         phase_override=None if a.phase == "auto" else a.phase, economy=a.economy)
 
 
 if __name__ == "__main__":

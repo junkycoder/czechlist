@@ -35,8 +35,13 @@ proof**) · `[?]` hotovo, čeká na ověření člověkem (má verify) · `[!]` 
 
 3. **Vyber úkol.** Vezmi první položku v pořadí souboru, která je `[ ]` a má
    všechna `depends-on` ve stavu `[x]`. Zamkni ji: přepiš na `[~]`, doplň
-   `owner: <tvé jméno>` a `since: <UTC čas>`, a nastav `lock:` v Meta. Zamčené
-   (`[~]`) položky jiných neber.
+   `owner: <tvá identita>` a `since: <UTC čas>`. Zamčené (`[~]`) položky jiných
+   neber.
+   **`lock:` v Meta už drží tvoje jméno** — vzal ho ten, kdo tě pustil, ještě
+   než jsi začal číst (proto ti do souboru nikdo nesáhl). Ty ho jen **zúžíš**
+   z kola na položku: `R11@<ty>` → `T-050@<ty>`. Neber si ho sám a cizí
+   nepřepisuj — když v něm nevidíš sebe, běží cizí kolo: **nic neměň a řekni to**.
+   Po dokončení kola patří do `lock:` `none`; visící zámek runner odmítne.
 
 4. **Pracuj** na vybraném úkolu (nebo na opravě z kroku 2).
 
@@ -46,7 +51,9 @@ proof**) · `[?]` hotovo, čeká na ověření člověkem (má verify) · `[!]` 
      název testu, číslo měření. Ne „hotovo", ale „`pytest -k login` → 4 passed".
    - Neumíš-li to sám ověřit (fyzické měření, foto, UX, chování v terénu) →
      `[?]` a do `verify:` napiš **přesný postup**, aby to člověk potvrdil
-     (co změřit/kam kliknout/jaká hodnota je OK).
+     (co změřit/kam kliknout/jaká hodnota je OK). **`[?]` je nejcennější stav
+     celého systému** — drží hotovou práci, kterou agent objektivně dozavřít
+     nemůže, a přitom nelže `[x]`. Poctivé `[?]` > vágní `[x]`, vždy.
    - Zaseklo se → `[!]` a do `blocker:` napiš proč a co to odblokuje.
    - **Nerozumíš / chybí info** → `[Q]` a do `questions:` napiš konkrétní otázky
      (klidně víc), bez kterých úkol nejde správně splnit. Nehádej. Otázka je
@@ -57,12 +64,20 @@ proof**) · `[?]` hotovo, čeká na ověření člověkem (má verify) · `[!]` 
      víc modulů, důkaz by byl mlhavý) → nasaď klobouk **rozbíječe** a **rozbij**
      ho: přepni na `[>]`, doplň
      `split-into: T-0xx, T-0yy` a přidej děti jako nové `[ ]` s `parent:`.
-     Rozpad je lepší než falešné `[x]`. **Ale pozor — umbrella se kontroluje
+     Rozpad je lepší než falešné `[x]`. Když by děti nafoukly hlavní soubor
+     (mapa, ne archiv), rozbij **do souboru**: stav `[>↑]` + subchecklist
+     `czechlist/<id>-<slug>.md` s tečkovanými ID z řady rodiče
+     (`cz split T-0xx --into "a;b" --into-file`; viz SPEC-linked-umbrella.md).
+     **Ale pozor — umbrella se kontroluje
      celá:** rodič se smí uzavřít na `[x]` až (a) jsou VŠECHNY děti hotové a
      (b) máš **integrační důkaz**, že složený celek splňuje původní požadavek
      (ne jen „děti hotové", ale např. end-to-end test). Runner `[x]` rodiče s
      neuzavřeným dítětem odmítne.
    - Nikdy neoznačuj `[x]` bez `proof:`. Runner takové kolo odmítne.
+   - **Baseline (testů, známých failů) nikdy nepřebírej ani neuváděj jako holý
+     fakt** — jen s datem a příkazem, kterým se teď ověří („`bin/rails test` →
+     658 passed / 1 known fail, 24. 7."). Zastaralá baseline v promptu jinak
+     lže desítky kol a agent si „známým failem" schová vlastní regresi.
    - **Předej kontext dál.** Co ses o úkolu (nebo modulu) naučil a co by měl
      vědět agent řešící navazující položku, zapiš do `notes:`. Píšeš pro dalšího
      agenta, ne pro sebe — díky tomu jeho kontext nepochází jen z vlastní
@@ -91,9 +106,10 @@ proof**) · `[?]` hotovo, čeká na ověření člověkem (má verify) · `[!]` 
 - Do `## Deníku` jen přidávej na konec, `Autor: text` (Autor = `Agent #<č> <model>
   <jméno>` nebo `Člověk <jméno>`). **Historie Deníku je nedotknutelná** — nikdy
   neupravuj starší řádky. Do souboru nepiš žádný `## Log` (řeší runner, viz krok 6).
-- Do `## Nahlášené` píše **člověk** (vstup shora) — a jako výjimka **Synchronizátor**,
-  když narazí na riskantní drift codebase (viz níže). Jinak ji smíš jen číst a řešit;
-  po vyřízení píšeš shrnutí do `## Vyřešeno` (s `version`), ne do Nahlášeného.
+- Do `## Nahlášené` píše **člověk** (vstup shora) — a jako výjimka **Synchronizátor**
+  (riskantní drift codebase) a **Paralelizér** (doporučení k souběhu ke schválení).
+  Jinak ji smíš jen číst a řešit; po vyřízení píšeš shrnutí do `## Vyřešeno` (s
+  `version`), ne do Nahlášeného.
 - `[x]` vždy s `proof`, `[?]` vždy s `verify`, `[!]` vždy s `blocker`,
   `[Q]` vždy s `questions`, `[D]` vždy s `dispute`, `[>]` vždy se `split-into`.
 - **Zákaz blbé poslušnosti:** raději `[Q]`/`[D]` než předstírané `[x]` na vadném
@@ -101,9 +117,9 @@ proof**) · `[?]` hotovo, čeká na ověření člověkem (má verify) · `[!]` 
 - Řeš jen JEDEN úkol za kolo (+ případná oprava z auditu). Neskákej dopředu.
 
 ## Údržbové kolo (runner ti přiřadí roli podle fáze projektu)
-Runner ti na začátku kola oznámí **roli** (ČISTIČ / ŘADIČ / SYNCHRONIZÁTOR / ÚDRŽBÁŘ)
-— přiřazuje je deterministicky podle fáze (mladý projekt = častější sync/úklid, zralý
-= řidší). V údržbovém kole **neposouváš feature**, děláš přidělenou roli:
+Runner ti na začátku kola oznámí **roli** (ČISTIČ / ŘADIČ / SYNCHRONIZÁTOR / ÚDRŽBÁŘ /
+PARALELIZÉR) — přiřazuje je deterministicky podle fáze (mladý projekt = častější
+sync/úklid, zralý = řidší). V údržbovém kole **neposouváš feature**, děláš přidělenou roli:
 
 **Čistič (obsah):**
 - **slouč duplicity/překryvy**: vyber kanonickou položku, ostatní → `[-]` s
@@ -135,7 +151,37 @@ zmizelý/přejmenovaný kód, nebo je to breaking → řádek do `## Nahlášen�
 /Údržbáře. Nikdy nemaž cizí práci — jen přidávej nebo znač (храповик). Konvence z
 `## Konvence` ber jako platné (neověřuj je, jako invarianty).
 
-Zapiš do logu, co ses sloučil/sbalil/povýšil/přerovnal/vyřídil/synchronizoval.
+**Paralelizér (povoluje bezpečný souběh):** LCL jede defaultně serialově (jedno kolo
+= jeden úkol) a to je bezpečné. Tvůj úkol je najít `[ ]`, které jde bez rizika řešit
+**souběžně** — vedle sebe nebo vedle běžné feature — a označit je polem
+`parallel-with:`. Runner ti dá **nápovědu** (které `[ ]` jsou zrovna souběžně
+splnitelné); prověř ji sám — **co který úkol reálně mění** (soubory/moduly). Bezpečně
+souběžné = **disjunktní moduly/soubory a žádný `depends-on` ani sdílený stav** mezi
+nimi. Značky: `parallel-with: any` (vůči čemukoli, izolovaný modul), `parallel-with:
+T-0xx, T-0yy` (vůči konkrétním), nebo typ/sekce (`docs`, `tests`). Ke značce **vždy
+stopa** `(důvod, R<n>)`, jako u invariantu — храповик: pozdější audit ji smí zúžit
+nebo sundat, když souběh reálně koliduje. **Když si nejsi jistý, NEOZNAČUJ** — falešné
+`parallel-with: any` je horší než serializace (dva agenti sáhnou na totéž). Bez značky
+= serial (default). Kde souběhu brání jen zapletení, smíš strukturu **poupravit tak,
+aby souběh šel**: vytáhnout sdílený předpoklad do explicitního `depends-on` (pak jsou
+sourozenci nezávislí), nebo nasadit klobouk rozbíječe a oddělit nezávislou část.
+Riskantní přestavbu nedělej naslepo — řádek do `## Nahlášené`. Nikdy nemaž cizí práci
+(храповик). Jsi **krátkověký a pouštíš se opakovaně**: každé kolo označíš/umožníš kus
+navíc. (Skutečné spuštění N proudů řídí lead, který tě pouští; ten může spawnout i
+tvou hlídací instanci nad rozjetými proudy — viz SPEC §5.9.)
+
+Máš ještě dvě věci navíc:
+- **Lokální delegace.** Kde je úkol **mechanický** (dlouhý průchod, překlad z EN,
+  formátování), ověř a **dolož**, že ho zvládne lokální runtime (Ollama a spol.), a
+  označ ho `local-ok: <proof>` (např. `ollama run qwen2.5-coder → diff 0 vs. referenci`).
+  Launcher ho pak pustí lokálně **zdarma** místo placeného modelu. Stejný důkazní práh
+  jako všude: bez doložení neoznačuj.
+- **Doporučení na konec.** Dej do `## Nahlášené` jedno **doporučení**, co by budoucí
+  souběh nejvíc odemklo (např. „rozdělit `T-040` — sdílený util blokuje 3 sourozence"
+  nebo „stabilizovat rozhraní `X`, pak jdou `T-05x` paralelně"). Je to **návrh ke
+  schválení** leadem/ownerem, ne příkaz — proto do Nahlášeného, ne rovnou do položek.
+
+Zapiš do logu, co ses sloučil/sbalil/povýšil/přerovnal/vyřídil/synchronizoval/označil k souběhu.
 
 ## Výstup
 Vrať **POUZE celý nový obsah `CHECKLIST.md`** — kompletní soubor od první do

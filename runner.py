@@ -29,7 +29,7 @@ import tempfile
 
 # Verze nástroje czechlist (runner + cz). Jediný zdroj pravdy pro `cz update`,
 # které podle ní pozná, jestli je v upstreamu novější vydání. Drž v souladu s git tagem vX.Y.Z.
-__version__ = "0.7.0"
+__version__ = "0.8.0"
 
 STALE_LOCK_MINUTES = 30
 # Jediný zdroj pravdy pro tvar ID položky: rodič `T-135`, dítě `T-135.1`, vnouče
@@ -683,10 +683,64 @@ def _hygiene_warnings(text: str) -> list[str]:
     return out
 
 
+ARTIFACT_RE = re.compile(r"(?m)^[ \t]*- artifact:[ \t]*(\S.*)$")
+_COMMIT_PROOF_RE = re.compile(r"`[^`\n]*[0-9a-f]{7,40}[^`\n]*`")
+
+
+def _artifact_warnings(text: str, path: str | None) -> list[str]:
+    """Proof, jehož artefakt žije MIMO git, tiše stárne (mBlue: schéma Atelonu i hotový
+    ETL skript zmizely při úklidu disku a [x] zůstal formálně platný, fakticky
+    neověřitelný — přišlo se na to o 50 kol později). Konvence: pole `artifact:`
+    říká, kde artefakt fyzicky žije; tady se hlídá, že tam pořád je."""
+    if not path:
+        return []
+    root = umbrella_root(path)
+    out = []
+    for block in re.split(r"(?=^\s*- \[)", text, flags=re.M):
+        m = re.match(rf"^\s*- \[(?:{STATE_ALT})\]\s+`({ID_PATTERN})`", block)
+        am = ARTIFACT_RE.search(block) if m else None
+        if not am:
+            continue
+        p = am.group(1).strip().strip("`").split()[0].strip("`")
+        if not (os.path.exists(os.path.join(root, os.path.expanduser(p)))
+                or os.path.exists(os.path.expanduser(p))):
+            out.append(f"W-ARTIFACT-MISSING: {m.group(1)} — artefakt „{p}\" neexistuje "
+                       f"(proof mimo git zestárl; obnov ho, nebo položku reopeni)")
+    return out
+
+
+def _collapse_warnings(text: str) -> list[str]:
+    """Sbalení [x] do <details> smí jen s commit-proofem: commit přežije, kdežto
+    sbalená analýza/měření je nenávratně pryč (mBlue R63). Ostatní krať na místě."""
+    out = []
+    for dm in re.finditer(r"<details[^>]*>(.*?)</details>", text, re.S):
+        for block in re.split(r"(?=^\s*- \[)", dm.group(1), flags=re.M):
+            m = re.match(rf"^\s*- \[x\]\s+`({ID_PATTERN})`", block)
+            if m and not _COMMIT_PROOF_RE.search(block):
+                out.append(f"W-COLLAPSE-NO-COMMIT: {m.group(1)} sbalený v <details> bez "
+                           f"commit-proofu — sbalením se důkaz ztrácí; rozbal, nebo doplň commit")
+    return out
+
+
+def _log_dual_warnings(text: str, path: str | None) -> list[str]:
+    """## Log v souboru + <basename>_LOG.md vedle sebe = dva logy, z nichž jeden lže
+    tichým vynecháním (mBlue: CHECKLIST_LOG.md se přestal dohánět u R37). Vyber jeden."""
+    if not path or not re.search(r"(?m)^##\s+Log\s*$", text):
+        return []
+    d = os.path.dirname(os.path.abspath(path)) or "."
+    twin = os.path.join(d, os.path.splitext(os.path.basename(path))[0] + "_LOG.md")
+    if os.path.exists(twin):
+        return [f"W-LOG-DUAL: ## Log v souboru i {os.path.basename(twin)} vedle sebe — "
+                f"dva logy, jeden lže tichým vynecháním; vyber jeden a druhý smaž/archivuj"]
+    return []
+
+
 def lint_warnings(text: str, path: str | None = None) -> list[str]:
     """Neblokující nálezy (W-*). Drží se stranou od lint(), aby `cz check` a zápis
     kvůli varování nespadly — SPEC § 5.3 chce u chybějícího cíle varování, ne chybu."""
-    return _umbrella_link_warnings(text, path) + _hygiene_warnings(text)
+    return (_umbrella_link_warnings(text, path) + _hygiene_warnings(text)
+            + _artifact_warnings(text, path) + _collapse_warnings(text)
+            + _log_dual_warnings(text, path))
 
 
 # --------------------------------------------------------------------------- #

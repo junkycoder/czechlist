@@ -51,7 +51,9 @@ proof**) · `[?]` hotovo, čeká na ověření člověkem (má verify) · `[!]` 
      název testu, číslo měření. Ne „hotovo", ale „`pytest -k login` → 4 passed".
    - Neumíš-li to sám ověřit (fyzické měření, foto, UX, chování v terénu) →
      `[?]` a do `verify:` napiš **přesný postup**, aby to člověk potvrdil
-     (co změřit/kam kliknout/jaká hodnota je OK).
+     (co změřit/kam kliknout/jaká hodnota je OK). **`[?]` je nejcennější stav
+     celého systému** — drží hotovou práci, kterou agent objektivně dozavřít
+     nemůže, a přitom nelže `[x]`. Poctivé `[?]` > vágní `[x]`, vždy.
    - Zaseklo se → `[!]` a do `blocker:` napiš proč a co to odblokuje.
    - **Nerozumíš / chybí info** → `[Q]` a do `questions:` napiš konkrétní otázky
      (klidně víc), bez kterých úkol nejde správně splnit. Nehádej. Otázka je
@@ -62,12 +64,20 @@ proof**) · `[?]` hotovo, čeká na ověření člověkem (má verify) · `[!]` 
      víc modulů, důkaz by byl mlhavý) → nasaď klobouk **rozbíječe** a **rozbij**
      ho: přepni na `[>]`, doplň
      `split-into: T-0xx, T-0yy` a přidej děti jako nové `[ ]` s `parent:`.
-     Rozpad je lepší než falešné `[x]`. **Ale pozor — umbrella se kontroluje
+     Rozpad je lepší než falešné `[x]`. Když by děti nafoukly hlavní soubor
+     (mapa, ne archiv), rozbij **do souboru**: stav `[>↑]` + subchecklist
+     `czechlist/<id>-<slug>.md` s tečkovanými ID z řady rodiče
+     (`cz split T-0xx --into "a;b" --into-file`; viz SPEC-linked-umbrella.md).
+     **Ale pozor — umbrella se kontroluje
      celá:** rodič se smí uzavřít na `[x]` až (a) jsou VŠECHNY děti hotové a
      (b) máš **integrační důkaz**, že složený celek splňuje původní požadavek
      (ne jen „děti hotové", ale např. end-to-end test). Runner `[x]` rodiče s
      neuzavřeným dítětem odmítne.
    - Nikdy neoznačuj `[x]` bez `proof:`. Runner takové kolo odmítne.
+   - **Baseline (testů, známých failů) nikdy nepřebírej ani neuváděj jako holý
+     fakt** — jen s datem a příkazem, kterým se teď ověří („`bin/rails test` →
+     658 passed / 1 known fail, 24. 7."). Zastaralá baseline v promptu jinak
+     lže desítky kol a agent si „známým failem" schová vlastní regresi.
    - **Předej kontext dál.** Co ses o úkolu (nebo modulu) naučil a co by měl
      vědět agent řešící navazující položku, zapiš do `notes:`. Píšeš pro dalšího
      agenta, ne pro sebe — díky tomu jeho kontext nepochází jen z vlastní

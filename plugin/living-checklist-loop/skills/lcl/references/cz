@@ -11,6 +11,12 @@ Autor pro deník: přepínač --as, nebo proměnná CZ_AUTHOR
 Příklady:
   cz sync                        # audit codebase → CHECKLIST.md (na existujícím: drift report)
   cz doctor                      # info o projektu + stav integrace czechlistu
+  cz stats                       # stav checklistu jedním pohledem + co hoří (na call)
+  cz stats --json                # totéž strojově (pro orchestrátor)
+  cz log --tail 10               # posledních 10 kol bez čtení celého souboru
+  cz last                        # poslední uzavřená položka s proof/verify (audit kola)
+  cz update                      # aktualizuj nástroj czechlist na novější verzi z upstreamu
+  cz update --check              # jen zjisti, jestli je novější (nic nezapíše)
   cz check
   cz next
   cz add "Rate-limit /login" -s Auth --why "brute-force" --dep T-006
@@ -19,11 +25,13 @@ Příklady:
   cz ask  T-016 -q "jaký limit?" -q "na IP nebo účet?"
   cz dispute T-020 --why "koliduje s INV-1"
   cz split T-014 --into "login;reset;redis counter"
+  cz split T-024 --into "migrace;filtry;menu" --into-file  # → [>↑] subchecklist czechlist/T-024-*.md
   cz report "Login občas 500 po tokenu"
   cz resolve "Login 500" --version 0.4.1 --note "viz T-031"
   cz diary "reopen T-011, backoff neměl strop"
 """
-import argparse, datetime as dt, importlib.util, os, re, subprocess, sys
+import argparse, datetime as dt, importlib.util, json, os, re, subprocess, sys
+import urllib.error, urllib.request
 
 # --- najdi a načti runner.py (vedle cz, nebo v ../) ---
 def _load_runner():
@@ -52,8 +60,10 @@ def author(a):
 
 # --------- textové operace nad checklistem ---------
 def item_block_span(text, id_):
-    # POZOR: [ \t]* (ne \s*), jinak by ^ chytlo i předchozí prázdný řádek
-    m = re.search(rf"(?m)^[ \t]*- \[.\] `{re.escape(id_)}`.*$", text)
+    # POZOR: [ \t]* (ne \s*), jinak by ^ chytlo i předchozí prázdný řádek.
+    # Stav se NESMÍ brát přes `.` — `[>↑]` je dvouznakový a tečka by ho minula
+    # (položka by „nešla najít"). Zdroj pravdy o markerech je R.STATE_ALT.
+    m = re.search(rf"(?m)^[ \t]*- \[(?:{R.STATE_ALT})\] `{re.escape(id_)}`.*$", text)
     if not m:
         return None
     rest = text[m.end():]
@@ -62,7 +72,9 @@ def item_block_span(text, id_):
 
 
 def set_state(block, new):
-    return re.sub(r"(?m)^([ \t]*- \[).(\] `)", rf"\g<1>{new}\g<2>", block, count=1)
+    # dtto: starý stav může být dvouznakový (`[>↑]`), nový taky
+    return re.sub(rf"(?m)^([ \t]*- \[)(?:{R.STATE_ALT})(\] `)",
+                  rf"\g<1>{new}\g<2>", block, count=1)
 
 
 def set_field(block, field, value):
@@ -119,26 +131,105 @@ def insert_item(text, section, block):
     return text[:hm.end()] + chunk + "\n" + text[end:]
 
 
+# --------- chybějící kostrové sekce: založ si ji sám (append-only, s kotvou) ---------
+# Kotva `<!-- @cz:slug -->` nad nadpisem je STABILNÍ adresa pro programové edity:
+# název sekce („## Log", „Deník") padá i do prózy a exact-match kotvení na něj je
+# dvojznačné. Marker se v próze nevyskytuje — agent cílí na něj, ne na nadpis.
+_SECTION_TPL = {
+    "Nahlášené": ("<!-- @cz:nahlasene -->\n## Nahlášené\n"
+                  "<!-- Vstup shora, NA OČÍCH. Píše člověk (i zvenku) nebo Synchronizátor "
+                  "(drift codebase).\n     1 řádek = 1 hlášení. Řeší Údržbář. -->\n"),
+    "Vyřešeno": ("<!-- @cz:vyreseno -->\n## Vyřešeno\n"
+                 "<!-- Údržbář sem píše, jak bylo hlášení vyřízeno a v jaké verzi. -->\n"),
+    "Deník": ("<!-- @cz:denik -->\n## Deník\n"
+              "<!-- VŽDY úplně na konci. Lidský, sdílený (lidé i agenti). Append-only.\n"
+              "     1 řádek = 1 note, formát  Autor: text. -->\n"),
+}
+# kam novou sekci položit: za první existující z řady (Deník má natvrdo konec souboru)
+_SECTION_AFTER = {"Nahlášené": ("Konvence", "Meta"), "Vyřešeno": ("Nahlášené", "Konvence", "Meta")}
+# konec těla sekce = další nadpis VČETNĚ případné @cz kotvy nad ním (nová sekce
+# se nesmí vklínit mezi kotvu a její nadpis)
+_NEXT_HDR_RE = re.compile(r"(?m)^(?:<!--\s*@cz:[a-z0-9-]+\s*-->\s*\n)?##\s")
+
+
+def ensure_section(text, header):
+    """Vrátí (text, založena?). Chybějící kostrovou sekci založí na konvenčním
+    místě — append-only, nic nepřepisuje. Cizí sekce zakládat neumí (jen kostrové)."""
+    if re.search(rf"(?m)^##\s+{re.escape(header)}\s*$", text):
+        return text, False
+    if header not in _SECTION_TPL:
+        die(f"sekce ## {header} v souboru není")
+    block = _SECTION_TPL[header]
+    if header == "Deník":
+        return text.rstrip("\n") + "\n\n" + block, True
+    at = None
+    for prev in _SECTION_AFTER[header]:
+        hm = re.search(rf"(?m)^##\s+{re.escape(prev)}\b.*$", text)
+        if hm:
+            nm = _NEXT_HDR_RE.search(text, hm.end())
+            at = nm.start() if nm else len(text)
+            break
+    if at is None:                      # žádná kotevní sekce → před první ## / na konec
+        nm = _NEXT_HDR_RE.search(text)
+        at = nm.start() if nm else len(text)
+    return text[:at].rstrip("\n") + "\n\n" + block + "\n" + text[at:].lstrip("\n"), True
+
+
+def _ensure_and_note(path, text, header):
+    text, created = ensure_section(text, header)
+    if created:
+        print(f"cz: sekce ## {header} v souboru nebyla — zakládám ji (s kotvou @cz)")
+    return text
+
+
 # --------- zapsat s realtime validací ---------
 def commit(path, text, changed="změna"):
-    errs = R.lint(text)
+    errs = R.lint(text, path)
     if errs:
         print(f"cz: {changed} ZAMÍTNUTA — porušila by konvence:")
         for e in errs:
             print(f"   - {e}")
         sys.exit(1)
+    for w in R.lint_warnings(text, path):     # W-* neblokují zápis (SPEC § 5.3)
+        print(f"cz: ⚠ {w}")
     R.atomic_write(path, text)
     print(f"cz: OK ({changed})")
 
 
 # --------- příkazy ---------
+def _git_show(path, ref):
+    """Podoba souboru v <ref>. Vrací None, když to nejde (není git / soubor tam není)."""
+    d = os.path.dirname(os.path.abspath(path)) or "."
+    rel = subprocess.run(["git", "-C", d, "ls-files", "--full-name", os.path.abspath(path)],
+                         capture_output=True, text=True)
+    if rel.returncode != 0 or not rel.stdout.strip():
+        return None
+    r = subprocess.run(["git", "-C", d, "show", f"{ref}:{rel.stdout.strip()}"],
+                       capture_output=True, text=True)
+    return r.stdout if r.returncode == 0 else None
+
+
 def cmd_check(path, a):
-    errs = R.lint(R.read(path))
+    text = R.read(path)
+    errs = R.lint(text, path)
+    warns = R.lint_warnings(text, path)
+    [print(f"⚠ {w}") for w in warns]            # W-* neshazují check (SPEC § 5.3)
+    # --since: kontrola KOLA, ne jen souboru. `validate()` umí runner ve své
+    # smyčce — jenže kdo pouští kola ručním spawnem agenta, ten skrz loop()
+    # nejde a celá tahle síť (round +1, neměnná ID, append-only deník, visící
+    # zámek) mu je nedostupná. Předchozí stav vezmeme z gitu, kde stejně je.
+    if getattr(a, "since", None):
+        before = _git_show(path, a.since)
+        if before is None:
+            die(f"`{a.since}` nejde přečíst (je to git repo? je {os.path.basename(path)} commitnutý?)")
+        errs += [f"[kolo] {e}" for e in R.validate(before, text, path)]
     if errs:
         print(f"✘ {path}: {len(errs)} chyb:")
         [print(f"   - {e}") for e in errs]
         sys.exit(1)
-    print(f"✔ {path}: OK")
+    print(f"✔ {path}: OK"
+          + (f" ({len(warns)} varování)" if warns else "")
+          + (f" (i jako kolo proti {a.since})" if getattr(a, "since", None) else ""))
 
 
 def cmd_next(path, a):
@@ -152,14 +243,39 @@ def cmd_next(path, a):
 
 
 def cmd_add(path, a):
-    text = R.read(path)
-    nid, text = bump_next_id(text)
-    block = (f"- [ ] `{nid}` {a.name}\n"
-             f"  - why: {a.why or '—'}\n"
-             f"  - depends-on: {a.dep or '—'}\n"
-             f"  - proof:")
-    text = insert_item(text, a.section, block)
-    commit(path, text, f"add {nid}")
+    """Přidání položky bezpečné vůči běžícímu kolu. Živý zámek = odmítni (--force
+    přebije); ID se rezervuje „zapiš a ověř" smyčkou — kdo prohraje souběh, čte
+    znovu a bere si další ID, místo aby ho tiše zdvojil (viz take_lock v runneru)."""
+    last_msg = ""
+    for _ in range(3):
+        text = R.read(path)
+        h = R.lock_holder(text)
+        if h and not R.lock_is_stale(h) and not getattr(a, "force", False):
+            die(f"kolo právě běží — zámek {h[0]}@{h[1]}"
+                + (f" since: {h[2]}" if h[2] else "")
+                + ". Přidávej mezi koly, nebo vědomě přebij: --force")
+        nid, ntext = bump_next_id(text)
+        block = (f"- [ ] `{nid}` {a.name}\n"
+                 f"  - why: {a.why or '—'}\n"
+                 f"  - depends-on: {a.dep or '—'}\n"
+                 f"  - proof:")
+        ntext = insert_item(ntext, a.section, block)
+        errs = R.lint(ntext, path)
+        if errs:
+            print(f"cz: add {nid} ZAMÍTNUT — porušil by konvence:")
+            [print(f"   - {e}") for e in errs]
+            sys.exit(1)
+        if R.read(path) != text:          # někdo psal pod rukama → celé znovu
+            last_msg = "soubor se změnil pod rukama"
+            continue
+        R.atomic_write(path, ntext)
+        if f"`{nid}`" in R.read(path):    # zapiš a ověř — vidím se po zápisu?
+            for w in R.lint_warnings(ntext, path):
+                print(f"cz: ⚠ {w}")
+            print(f"cz: OK (add {nid})")
+            return
+        last_msg = f"zápis {nid} přepsal souběžný zapisovač"
+    die(f"add se 3× nepovedl ({last_msg}) — běží kolo? Zkus po jeho konci.")
 
 
 def cmd_done(path, a):
@@ -196,10 +312,59 @@ def cmd_dispute(path, a):
     commit(path, replace_block(text, a.id, blk), f"dispute {a.id}")
 
 
+def _slugify(name, max_len=40):
+    """ascii slug z názvu položky pro jméno subchecklistu (Addendum A.2)."""
+    tbl = str.maketrans("áčďéěíňóřšťúůýž", "acdeeinorstuuyz")
+    s = re.sub(r"[*_`#()\[\]{}]", "", name.lower()).translate(tbl)
+    s = re.sub(r"[^a-z0-9]+", "-", s).strip("-")
+    return s[:max_len].rstrip("-") or "rozpad"
+
+
+def _split_into_file(path, a, parts):
+    """--file: děti do subchecklistu czechlist/<id>-<slug>.md (SPEC-linked-umbrella).
+    Tečkovaná ID z VLASTNÍ řady rodiče (T-140.1…) — globální next-id zůstává volný
+    pro vlastníka checklistu (kolize při běžícím kole byla reálná bolest, viz
+    CZECHLIST_FEEDBACK.md bod 2). Rodič přejde na [>↑]; cestu řeší jméno souboru."""
+    text = R.read(path)
+    span = item_block_span(text, a.id)
+    if not span:
+        die(f"{a.id} nenalezeno")
+    root = R.umbrella_root(path)
+    if R.umbrella_candidates(a.id, root):
+        die(f"subchecklist pro {a.id} už existuje: "
+            f"{R.UMBRELLA_DIR}/{R.umbrella_candidates(a.id, root)[0]}")
+    head = text[span[0]:span[1]].strip().splitlines()[0]
+    name = re.sub(rf"^\s*- \[(?:{R.STATE_ALT})\]\s+`{re.escape(a.id)}`\s*", "", head).strip()
+    kids = [(f"{a.id}.{n}", part) for n, part in enumerate(parts, 1)]
+    base = os.path.basename(path)
+    childblocks = "\n\n".join(
+        f"- [ ] `{nid}` {nm}\n  - why: —\n  - depends-on: —\n  - proof:" for nid, nm in kids)
+    sub = (f"# {a.id} — {name or 'rozpad'}\n\n"
+           f"Subchecklist k `{a.id}` v [`../{base}`](../{base}). "
+           f"Rodič drží why + zadání + invarianty; tady jsou KROKY.\n\n"
+           f"## Meta\n- parent: {a.id}\n- next-id: {a.id}.{len(kids) + 1}\n- lock: none\n\n"
+           f"---\n\n{childblocks}\n")
+    subdir = os.path.join(root, R.UMBRELLA_DIR)
+    subpath = os.path.join(subdir, f"{a.id}-{_slugify(name)}.md")
+    blk = set_state(text[span[0]:span[1]], R.UMBRELLA_LINKED)
+    newtext = replace_block(text, a.id, blk)
+    errs = [f"[sub] {e}" for e in R.lint(sub)] + R.lint(newtext, path)
+    if errs:                       # obě strany zkontroluj DŘÍV, než cokoli zapíšeš
+        print("cz: split --file ZAMÍTNUT — porušil by konvence:")
+        [print(f"   - {e}") for e in errs]
+        sys.exit(1)
+    os.makedirs(subdir, exist_ok=True)
+    R.atomic_write(subpath, sub)   # napřed dítě, ať commit rodiče nehlásí W-UMBRELLA-MISSING
+    commit(path, newtext,
+           f"split {a.id} → [>↑] {os.path.relpath(subpath, root)} ({len(kids)} dětí)")
+
+
 def cmd_split(path, a):
     parts = [p.strip() for p in a.into.split(";") if p.strip()]
     if len(parts) < 2:
         die("split --into \"a;b\" potřebuje aspoň dvě části")
+    if getattr(a, "into_file", False):
+        return _split_into_file(path, a, parts)
     text = R.read(path)
     kids = []
     for name in parts:
@@ -219,7 +384,8 @@ def cmd_split(path, a):
 
 
 def cmd_report(path, a):
-    commit(path, append_to_section(R.read(path), "Nahlášené", f"- {a.text}"),
+    text = _ensure_and_note(path, R.read(path), "Nahlášené")
+    commit(path, append_to_section(text, "Nahlášené", f"- {a.text}"),
            "report → ## Nahlášené")
 
 
@@ -227,14 +393,42 @@ def cmd_resolve(path, a):
     line = f"- „{a.text}" + (f"\" → vyřešeno ve v{a.version}" if a.version else "\" → vyřešeno")
     if a.note: line += f", {a.note}"
     line += ". (Údržbář)"
-    commit(path, append_to_section(R.read(path), "Vyřešeno", line),
+    text = _ensure_and_note(path, R.read(path), "Vyřešeno")
+    commit(path, append_to_section(text, "Vyřešeno", line),
            "resolve → ## Vyřešeno")
 
 
 def cmd_diary(path, a):
     who = author(a)
-    commit(path, append_to_section(R.read(path), "Deník", f"{who}: {a.text}"),
+    text = _ensure_and_note(path, R.read(path), "Deník")
+    commit(path, append_to_section(text, "Deník", f"{who}: {a.text}"),
            "diary → ## Deník")
+
+
+def cmd_lock(path, a):
+    """Zámek kola pro toho, kdo kolo pouští RUČNĚ (bez runneru) — typicky PM,
+    který spawnuje agenta. Vem ho DŘÍV, než agent naběhne: agent pak čte soubor
+    už zamčený a nikdo mu do něj nesáhne od první vteřiny."""
+    h = R.lock_holder(R.read(path))
+    if a.action == "status":
+        if not h:
+            print("cz: lock: none — volno")
+        else:
+            stale = " (VYPRŠELÝ, jde přebrat)" if R.lock_is_stale(h) else ""
+            print(f"cz: lock: {h[0]}@{h[1]}" + (f" since: {h[2]}" if h[2] else "") + stale)
+        return
+    if a.action == "release":
+        if h and not a.agent:
+            die(f"zámek drží {h[1]} — uvolnit cizí jde jen s --agent {h[1]}")
+        R.release_lock(path, a.agent or (h[1] if h else ""))
+        print("cz: OK (lock → none)")
+        return
+    # take
+    if not a.agent:
+        die("`cz lock take` chce --agent (tvoje identita = model+nastavení, viz §3.7)")
+    ok, msg = R.take_lock(path, a.round or f"R{R.get_round(R.read(path)) + 1}", a.agent)
+    print(("cz: OK — " if ok else "cz: ⛔ ") + msg)
+    sys.exit(0 if ok else 1)
 
 
 # --------- audit codebase → kostra CHECKLIST.md (sdílí sync i doctor) ---------
@@ -324,6 +518,7 @@ _SKELETON = """<!-- lcl:v1 -->
   Tenhle soubor založil `cz sync` jako kostru z auditu codebase — smyčka ji dopracuje.
 -->
 
+<!-- @cz:meta -->
 ## Meta
 - lang: {lang}
 - version: 0.1.0
@@ -331,16 +526,27 @@ _SKELETON = """<!-- lcl:v1 -->
 - next-id: T-004
 - lock: none
 
+<!-- @cz:konvence -->
+## Konvence
+<!-- Kontrakt „jak se tu pracuje". NEOVĚŘUJE se (jako Invarianty), ale agenti ho ctí.
+     `cz sync` předvyplnil z auditu git+codebase; tým dopíše zbytek (řádky s TODO).
+     Zdroj pravdy zůstává projekt, ne tenhle soubor. -->
+{conventions}
+
 ---
 
+<!-- @cz:nahlasene -->
 ## Nahlášené
-<!-- Vstup shora, NA OČÍCH. Píše jen člověk (i zvenku). 1 řádek = 1 hlášení. Řeší Údržbář. -->
+<!-- Vstup shora, NA OČÍCH. Píše člověk (i zvenku) nebo Synchronizátor (drift codebase).
+     1 řádek = 1 hlášení. Řeší Údržbář. -->
 
+<!-- @cz:vyreseno -->
 ## Vyřešeno
 <!-- Údržbář sem píše, jak bylo hlášení vyřízeno a v jaké verzi. -->
 
 ---
 
+<!-- @cz:audit -->
 ## Audit codebase
 > **Popis:** Bootstrap paměti projektu z existující codebase.
 >   Detekce: {langs_line}; git: {git}; {nfiles} souborů.{man_desc}
@@ -372,10 +578,12 @@ _SKELETON = """<!-- lcl:v1 -->
 
 ---
 
+<!-- @cz:archiv -->
 ## Archiv
 
 ---
 
+<!-- @cz:denik -->
 ## Deník
 <!-- VŽDY úplně na konci. Lidský, sdílený (lidé i agenti). Append-only.
      1 řádek = 1 note, formát  Autor: text. -->
@@ -387,6 +595,69 @@ def _fmt_langs(langs):
     if not langs:
         return "žádný známý zdrojový kód nerozpoznán"
     return ", ".join(f"{nm} ({n})" for nm, n in langs[:5])
+
+
+# --------- detekce konvencí projektu → předvyplní ## Konvence (read-only) ---------
+# (jméno souboru → lidský štítek). Tečkové jméno se matchuje i jako prefix (.eslintrc*).
+_CONFIG_HINTS = [(".rubocop.yml", "RuboCop"), (".rubocop_todo.yml", "RuboCop"),
+                 (".eslintrc", "ESLint"), (".prettierrc", "Prettier"),
+                 ("ruff.toml", "Ruff"), (".flake8", "Flake8"), (".pylintrc", "Pylint"),
+                 ("rustfmt.toml", "rustfmt"), (".editorconfig", "EditorConfig"),
+                 (".stylelintrc", "Stylelint"), (".golangci.yml", "golangci-lint")]
+
+
+def _git_conventions(root):
+    """Z git logu: styl commit messages (conventional?), počet autorů, tag konvence."""
+    if not os.path.isdir(os.path.join(root, ".git")):
+        return ("", 0, "")
+    try:
+        subj = subprocess.run(["git", "-C", root, "log", "-80", "--format=%s"],
+                              capture_output=True, text=True).stdout.splitlines()
+        conv = sum(1 for s in subj if re.match(r"^\w+(\([^)]*\))?!?:\s", s))
+        style = ("conventional commits (feat:/fix:/chore:)" if subj and conv >= len(subj) * 0.5
+                 else ("volný styl commit messages" if subj else ""))
+        auth = subprocess.run(["git", "-C", root, "log", "-200", "--format=%an"],
+                              capture_output=True, text=True).stdout.splitlines()
+        n_auth = len({a.strip() for a in auth if a.strip()})
+        tags = subprocess.run(["git", "-C", root, "tag", "-l"],
+                              capture_output=True, text=True).stdout.split()
+        tag_conv = ("semver tagy vX.Y.Z" if any(re.match(r"^v?\d+\.\d+\.\d+", t) for t in tags)
+                    else (f"{len(tags)} tagů" if tags else ""))
+        return (style, n_auth, tag_conv)
+    except OSError:
+        return ("", 0, "")
+
+
+def _detect_conventions(root):
+    """Předvyplní ## Konvence z git historie + config souborů. Placeholder, ne pravda."""
+    try:
+        present = set(os.listdir(root))
+    except OSError:
+        present = set()
+
+    def has(name):  # přesná shoda nebo prefix (.eslintrc → .eslintrc.json)
+        return name in present or (name.startswith(".") and any(n.startswith(name) for n in present))
+
+    lint = sorted({label for fn, label in _CONFIG_HINTS if has(fn)})
+    ci = [nm for nm, ok in (("GitHub Actions", os.path.isdir(os.path.join(root, ".github", "workflows"))),
+                            ("Gitea", os.path.isdir(os.path.join(root, ".gitea"))),
+                            ("GitLab CI", ".gitlab-ci.yml" in present)) if ok]
+    testdir = next((d for d in ("test", "tests", "spec")
+                    if os.path.isdir(os.path.join(root, d))), None)
+    style, n_auth, tags = _git_conventions(root)
+    build = "; ".join(filter(None, [
+        f"testy: {testdir}/" if testdir else "",
+        "lint: " + ", ".join(lint) if lint else "",
+        "CI: " + ", ".join(ci) if ci else ""])) or "_TODO tým_"
+    authors = ("1 autor" if n_auth == 1 else
+               f"{n_auth} autoři" if 2 <= n_auth <= 4 else
+               f"{n_auth} autorů" if n_auth else "")
+    commit = "; ".join(filter(None, [style, authors, tags])) or "_TODO tým_"
+    return ("- **Build/test/lint:** " + build + "\n"
+            "- **Commit/branch:** " + commit + " — _TODO: branch model, merge pravidla_\n"
+            "- **Review & merge:** _TODO tým_\n"
+            "- **Styl & glosář:** " + (", ".join(lint) if lint else "_TODO tým_")
+            + " — _TODO: glosář domény_")
 
 
 def _mentioned(text, name):
@@ -462,7 +733,7 @@ def cmd_sync(path, a):
         name=name, lang=a.lang, langs_line=langs_line, git=git, nfiles=f["nfiles"],
         man_desc=man_desc, man_notes=man_notes, topdirs=", ".join(f["topdirs"]) or "—",
         todo_notes=todo_notes, date=dt.date.today().isoformat(),
-        root_name=os.path.basename(root) or root)
+        root_name=os.path.basename(root) or root, conventions=_detect_conventions(root))
     errs = R.lint(text)
     if errs:  # pojistka: sync nesmí nikdy vyrobit nevalidní soubor
         print("cz: sync vygeneroval nevalidní soubor (nahlas to jako bug):")
@@ -478,7 +749,8 @@ def cmd_sync(path, a):
 
 # --------- doctor: info o projektu + stav integrace czechlistu (read-only) ---------
 _STATE_NAME = {" ": "todo", "~": "rozpracováno", "x": "hotovo", "?": "ověří člověk",
-               "!": "blokováno", "Q": "otázka", "D": "spor", ">": "rozpad", "-": "zrušeno"}
+               "!": "blokováno", "Q": "otázka", "D": "spor", ">": "rozpad", "-": "zrušeno",
+               R.UMBRELLA_LINKED: "rozpad do souboru"}
 _FLOW_DOCS = {"DIARY.MD", "UKOLY.MD", "ÚKOLY.MD", "AGENTS.MD", "AGENT.MD", "TODO.MD",
               "TASKS.MD", "NOTES.MD", "CHANGELOG.MD"}
 
@@ -518,7 +790,7 @@ def cmd_doctor(path, a):
     f = _audit(root)
     name = _project_name(root, None)
     git = "ano" if f["git"] else "ne"
-    print(f"czechlist doctor — „{name}\"")
+    print(f"czechlist doctor — „{name}\"  (nástroj v{getattr(R, '__version__', '?')})")
     print(f"  projekt:")
     print(f"    jazyky:    {_fmt_langs(f['langs'])}")
     print(f"    manifesty: {'; '.join(f['manifests']) or '—'}")
@@ -555,35 +827,440 @@ def cmd_doctor(path, a):
     print(f"    verdikt:  {v}")
 
 
+# --------- stats: stav checklistu jedním pohledem + co hoří na call (read-only) ---------
+def _stat_blocks(text):
+    """[(stav, id, název, celý blok), …] pro všechny položky (vč. archivovaných)."""
+    out = []
+    for block in re.split(r"(?=^\s*- \[)", text, flags=re.M):
+        m = re.match(rf"^\s*- \[({R.STATE_ALT})\]\s+`({R.ID_PATTERN})`[ \t]*(.*)", block)
+        if m:
+            out.append((m.group(1), m.group(2), m.group(3).strip(), block))
+    return out
+
+
+def _field(block, field):
+    m = re.search(rf"{field}:[ \t]*(\S.*)", block)
+    return m.group(1).strip() if m else ""
+
+
+def _first_question(block):
+    """První otázka z questions: — na řádku, nebo první pod-odrážka/číslovaná."""
+    m = re.search(r"questions:[ \t]*(\S.*)", block)
+    if m:
+        return m.group(1).strip()
+    m = re.search(r"questions:[ \t]*\n\s+(?:-|\d+[.)])\s+(\S.*)", block)
+    return m.group(1).strip() if m else ""
+
+
+def _reported_lines(text):
+    """Nevyřízená hlášení z ## Nahlášené (řádky '- …' pod hlavičkou)."""
+    m = re.search(r"(?m)^##\s+Nahlášené\s*$", text)
+    if not m:
+        return []
+    rest = text[m.end():]
+    nm = re.search(r"(?m)^##\s+\S", rest)
+    body = rest[:nm.start()] if nm else rest
+    return [l.strip()[2:].strip() for l in body.splitlines() if l.strip().startswith("- ")]
+
+
+def _short(s, n=100):
+    return s if len(s) <= n else s[:n - 1] + "…"
+
+
+def _count_states(blocks):
+    c = {}
+    for (s, _i, _n, _b) in blocks:
+        c[s] = c.get(s, 0) + 1
+    return c
+
+
+def _section_stats(text):
+    """[(název sekce, counts, počet položek)] — jen sekce, které položky mají."""
+    parts = re.split(r"(?m)^##[ \t]+(.+?)[ \t]*$", text)
+    out = []
+    for hdr, body in zip(parts[1::2], parts[2::2]):
+        blocks = _stat_blocks(body)
+        if blocks:
+            out.append((hdr, _count_states(blocks), len(blocks)))
+    return out
+
+
+def _sub_checklists(text, path, _seen=None, _depth=0):
+    """[(id deštníku, relativní cesta, obsah)] všech dosažitelných subchecklistů [>↑].
+    Rekurzivně (dítě smí být samo deštníkem, SPEC § 3.5); cykly hlídá _seen —
+    stats je nesmí roztočit, od hlášení cyklu je E-UMBRELLA-CYCLE v checku."""
+    if _depth >= R.UMBRELLA_MAX_DEPTH:
+        return []
+    seen = _seen if _seen is not None else {os.path.realpath(path)}
+    root = R.umbrella_root(path)
+    out = []
+    for id_, _h in R.umbrella_items(text):
+        if not id_:
+            continue
+        tgt = R.umbrella_target(id_, root)
+        if not tgt or os.path.realpath(tgt) in seen:
+            continue
+        try:
+            body = R.read(tgt)
+        except OSError:
+            continue
+        seen.add(os.path.realpath(tgt))
+        out.append((id_, os.path.relpath(tgt, root), body))
+        out += _sub_checklists(body, tgt, seen, _depth + 1)
+    return out
+
+
+def _item_fires(blocks, origin=""):
+    """Strukturované ohně z položek (spor > otázka > blokace > verify)."""
+    where = f" ({origin})" if origin else ""
+    fires = []
+    for kind, state, label, get in (
+            ("dispute", "D", "spor", lambda b: _field(b, "dispute")),
+            ("question", "Q", "otázka", _first_question),
+            ("blocker", "!", "blocker", lambda b: _field(b, "blocker")),
+            ("verify", "?", "ověř člověkem", lambda b: _field(b, "verify"))):
+        for (s, i, n, b) in blocks:
+            if s == state:
+                fires.append({"kind": kind, "id": i, "file": origin or None,
+                              "text": f"[{state}] {i}{where} {n} — {label}: {get(b) or '—'}"})
+    return fires
+
+
+def gather_stats(path):
+    """Sesbírá všechna data pro stats do dictu (společné pro lidský výstup i --json)."""
+    root = os.path.dirname(os.path.abspath(path)) or "."
+    text = R.read(path)
+    blocks = _stat_blocks(text)
+    subs = _sub_checklists(text, path)
+    sub_blocks = [(sid, rel, _stat_blocks(body)) for sid, rel, body in subs]
+    all_blocks = blocks + [b for _sid, _rel, bs in sub_blocks for b in bs]
+    counts = _count_states(all_blocks)
+    total = len(all_blocks)
+    live = total - counts.get("-", 0)          # zrušené se do postupu nepočítají
+    done = counts.get("x", 0)
+
+    # 🔥 co hoří — seřazené podle naléhavosti (rozbitý soubor > spor > otázka >
+    # hlášení > blokace > verify > vypršelý zámek > thrash > drift)
+    h = R.lock_holder(text)
+    fires = [{"kind": "check", "id": None, "file": None, "text": f"✘ check: {e}"}
+             for e in R.lint(text, path)]
+    fires += [{"kind": "check-warning", "id": None, "file": None, "text": f"⚠ {w}"}
+              for w in R.lint_warnings(text, path)]
+    item_fires = _item_fires(blocks) + [f for sid, rel, bs in sub_blocks
+                                        for f in _item_fires(bs, rel)]
+    order = {"dispute": 0, "question": 1, "blocker": 3, "verify": 4}
+    item_fires.sort(key=lambda f: order[f["kind"]])
+    reported = [{"kind": "reported", "id": None, "file": None, "text": f"nahlášené: {r}"}
+                for r in _reported_lines(text)]
+    # hlášení mezi otázky a blokace (naléhavostí je to vstup člověka, jako otázka)
+    cut = len([f for f in item_fires if order[f["kind"]] < 3])
+    fires += item_fires[:cut] + reported + item_fires[cut:]
+    if h and R.lock_is_stale(h):
+        fires.append({"kind": "stale-lock", "id": None, "file": None,
+                      "text": f"zámek {h[0]}@{h[1]} VYPRŠEL — uvolni: cz lock release --agent \"{h[1]}\""})
+    for i, n_re in sorted(R.reopen_counts(R.read_log(path)).items()):
+        if n_re > 2:
+            fires.append({"kind": "thrash", "id": i, "file": None,
+                          "text": f"thrash: {i} reopenutý {n_re}× — potřebuje rozhodnutí člověka"})
+    n_since = _git_since_lcl(root)
+    if n_since:
+        fires.append({"kind": "drift", "id": None, "file": None,
+                      "text": f"drift: {n_since} commitů od posledního lcl kola — mrkni na cz sync"})
+
+    front = R.actionable_frontier(text)
+    return {
+        "project": _project_name(root, None),
+        "round": R.get_round(text), "phase": R.project_phase(text),
+        "checklist_version": meta_get(text, "version", "?"),
+        "tool_version": getattr(R, "__version__", "?"),
+        "counts": counts, "counts_root": _count_states(blocks),
+        "total": total, "live": live, "done": done,
+        "pct": round(100 * done / live) if live else 0,
+        "open": len([s for (s, _i, _n, _b) in all_blocks if s in R.OPEN_STATES]),
+        "sections": [{"name": nm, "counts": c, "total": n}
+                     for nm, c, n in _section_stats(text)],
+        "subchecklists": [{"id": sid, "file": rel, "counts": _count_states(bs),
+                           "total": len(bs)} for sid, rel, bs in sub_blocks],
+        "frontier": front, "next": R.next_actionable(text),
+        "parallel_marked": sorted(i for i in front if i in R.marked_parallel(text)),
+        "lock": ({"target": h[0], "agent": h[1], "since": h[2],
+                  "stale": R.lock_is_stale(h)} if h else None),
+        "fires": fires,
+    }
+
+
+def _fmt_counts(c):
+    return ", ".join(f"{c[s]}× {_STATE_NAME.get(s, s)}" for s in sorted(c)) or "prázdno"
+
+
+def cmd_stats(path, a):
+    """Stav checklistu + co hoří (potřebuje člověka NA CALL). Čistě read-only."""
+    d = gather_stats(path)
+    if getattr(a, "json", False):
+        print(json.dumps(d, ensure_ascii=False, indent=2))
+        return
+    print(f"czechlist stats — „{d['project']}\"  (kolo {d['round']}, fáze {d['phase']}, "
+          f"checklist v{d['checklist_version']}, nástroj v{d['tool_version']})")
+    subs = d["subchecklists"]
+    poloz = f"  položky:  {d['total']} ({_fmt_counts(d['counts'])})"
+    if subs:
+        n_sub = sum(s["total"] for s in subs)
+        poloz += f" — z toho {n_sub} v {len(subs)} subchecklistech"
+    print(poloz)
+    bar_n = 20
+    fill = round(bar_n * d["done"] / d["live"]) if d["live"] else 0
+    print(f"  postup:   [{'█' * fill}{'░' * (bar_n - fill)}] {d['done']}/{d['live']} "
+          f"hotovo ({d['pct']} %), otevřených {d['open']}")
+    for s in d["sections"]:
+        print(f"    · {_short(s['name'], 44):<44} {s['total']:>3}  ({_fmt_counts(s['counts'])})")
+    for s in subs:
+        print(f"    ↑ {_short(s['id'] + ' — ' + s['file'], 44):<44} {s['total']:>3}  "
+              f"({_fmt_counts(s['counts'])})")
+    if d["frontier"]:
+        line = (f"  fronta:   splnitelných hned {len(d['frontier'])}"
+                f" ({', '.join(d['frontier'][:6])}{', …' if len(d['frontier']) > 6 else ''})")
+        if d["parallel_marked"]:
+            line += f", z toho parallel-with: {len(d['parallel_marked'])}"
+        print(line)
+        print(f"            další na řadě: {d['next']}")
+    else:
+        print("  fronta:   žádný splnitelný [ ] úkol — hotovo, nebo vše čeká na člověka")
+    if d["lock"]:
+        lk = d["lock"]
+        print(f"  zámek:    {lk['target']}@{lk['agent']}"
+              + (f" since: {lk['since']}" if lk["since"] else "")
+              + (" (VYPRŠELÝ)" if lk["stale"] else " — kolo právě běží"))
+    if d["fires"]:
+        print(f"  🔥 hoří ({len(d['fires'])}):")
+        for f_ in d["fires"]:
+            print(f"    - {_short(f_['text'])}")
+    else:
+        print("  ✔ nic nehoří — žádný spor, otázka, blokace ani hlášení. Smyčka může běžet.")
+
+
+# --------- log: čtení posledních kol / append řádku bez křehkých kotev ---------
+def _log_section_lines(text):
+    """Všechny odrážky z ## Log (nejen '- R…' — patří sem i '- sync · …' zápisy)."""
+    m = re.search(r"(?m)^##\s+Log\s*$", text)
+    if not m:
+        return []
+    rest = text[m.end():]
+    nm = re.search(r"(?m)^##\s+\S", rest)
+    body = rest[:nm.start()] if nm else rest
+    return [l for l in body.splitlines() if l.strip().startswith("- ")]
+
+
+def cmd_log(path, a):
+    """--tail N: posledních N řádků Logu (in-file ## Log, jinak sidecar .log).
+    S textem: append řádku na konec ## Log — strukturní operace místo ručního
+    editu, žádné kotvení na dvojznačný řetězec „## Log" v próze."""
+    text = R.read(path)
+    if a.line:
+        if not re.search(r"(?m)^##\s+Log\s*$", text):
+            die(f"## Log v souboru není — log tohoto projektu píše runner do sidecar "
+                f"{os.path.basename(R.log_path_for(path))}")
+        line = a.line if a.line.lstrip().startswith("-") else f"- {a.line}"
+        commit(path, append_to_section(text, "Log", line), "log append")
+        return
+    n = a.tail or 10
+    lines = _log_section_lines(text)
+    src = "## Log"
+    if not lines:
+        lines = [l for l in R.read_log(path).splitlines() if l.strip().startswith("- ")]
+        src = os.path.basename(R.log_path_for(path))
+    if not lines:
+        print("cz: žádné log řádky (## Log v souboru není a sidecar je prázdný)")
+        return
+    print(f"cz log — posledních {min(n, len(lines))} z {len(lines)} řádků ({src}):")
+    for l in lines[-n:]:
+        print(l)
+
+
+# --------- last: poslední uzavřená položka s důkazem (audit na začátku kola) ---------
+def cmd_last(path, a):
+    """Poslední uzavřená ([x]/[?]) položka + její proof/verify. Kolo začíná auditem
+    předchůdce — tohle ho servíruje jedním příkazem místo lovení v Logu."""
+    text = R.read(path)
+    state_by = {i: s for (s, i, _n, _b) in _stat_blocks(text)}
+    lines = _log_section_lines(text) or \
+        [l for l in R.read_log(path).splitlines() if l.strip().startswith("- ")]
+    for line in reversed(lines):
+        for i in re.findall(R.ID_PATTERN, line):
+            if state_by.get(i) not in ("x", "?"):
+                continue
+            span = item_block_span(text, i)
+            if not span:
+                continue          # ID žije v subchecklistu — hledej dalšího kandidáta
+            print(f"cz last — poslední uzavřená: {i} [{state_by[i]}]")
+            print(f"  log: {_short(line.strip(), 160)}")
+            print(text[span[0]:span[1]].rstrip())
+            return
+    closed = [(s, i) for (s, i, _n, _b) in _stat_blocks(text) if s in ("x", "?")]
+    if not closed:
+        print("cz: žádná uzavřená položka ([x]/[?]) — není co auditovat")
+        return
+    s, i = closed[-1]
+    span = item_block_span(text, i)
+    print(f"cz last — poslední uzavřená: {i} [{s}] (bez Logu — poslední v pořadí souboru)")
+    print(text[span[0]:span[1]].rstrip())
+
+
+# --------- update: aktualizuj NÁSTROJ czechlist (cz + runner.py) z upstreamu ---------
+# Pointa: v cizím repu (kam se czechlist jen zkopíroval) stáhne novější vydání a
+# přepíše lokální kopie nástroje. NEsahá na CHECKLIST.md ani na kód projektu — jen na sebe.
+CZ_REPO = "junkycoder/czechlist"
+_TOOL_CORE = ("cz", "runner.py")            # jádro nástroje — aktualizuje se vždy
+_TOOL_OPTIONAL = ("living-checklist-loop.plugin", "CHECKLIST.template.md")  # jen když už v repu jsou
+
+
+def _http_get(url, accept=None):
+    req = urllib.request.Request(url, headers={"User-Agent": "czechlist-update"})
+    if accept:
+        req.add_header("Accept", accept)
+    tok = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
+    if tok and "api.github.com" in url:          # token jen na API (ne na veřejný raw)
+        req.add_header("Authorization", f"Bearer {tok}")
+    with urllib.request.urlopen(req, timeout=20) as r:
+        return r.read()
+
+
+def _semver(tag):
+    m = re.match(r"v?(\d+)\.(\d+)\.(\d+)", (tag or "").strip())
+    return tuple(int(x) for x in m.groups()) if m else None
+
+
+def _latest_tag(repo):
+    """Nejvyšší semver tag z GitHub API. Vrátí (název_tagu, semver_n-tice) nebo None."""
+    data = json.loads(_http_get(f"https://api.github.com/repos/{repo}/tags",
+                                accept="application/vnd.github+json"))
+    best = None
+    for t in data:
+        sv = _semver(t.get("name", ""))
+        if sv and (best is None or sv > best[1]):
+            best = (t["name"], sv)
+    return best
+
+
+def cmd_update(path, a):
+    repo = a.repo or CZ_REPO
+    here = os.path.dirname(os.path.abspath(__file__))
+    local = getattr(R, "__version__", None)
+    local_sv = _semver(local)
+    print(f"cz update — nástroj czechlist v „{os.path.basename(here) or here}\"")
+    print(f"    lokální verze: {local or '?'}   upstream: {repo}")
+
+    # kam sáhnout: buď přišpendlený ref (--ref tag/větev/commit), nebo nejnovější tag
+    if a.ref:
+        ref, target_label = a.ref, a.ref
+    else:
+        try:
+            latest = _latest_tag(repo)
+        except (urllib.error.URLError, ValueError, KeyError) as e:
+            die(f"nepodařilo se zjistit nejnovější verzi z {repo}: {e}")
+        if not latest:
+            die(f"v {repo} jsem nenašel žádný semver tag (vX.Y.Z) — zkus --ref <větev>")
+        target_label, target_sv = latest
+        ref = target_label
+        print(f"    nejnovější:    {target_label}")
+        if local_sv and target_sv <= local_sv and not a.force:
+            print(f"cz: ✔ už máš nejnovější ({local}). "
+                  f"(přesto přepsat: --force · konkrétní verze/větev: --ref)")
+            return
+
+    # co aktualizovat: jádro vždy, volitelné jen když už tu leží (cizímu repu nic nepodstrkuj)
+    files = list(_TOOL_CORE) + [f for f in _TOOL_OPTIONAL if os.path.exists(os.path.join(here, f))]
+    print(f"    soubory:       {', '.join(files)}   ref: {ref}")
+    if a.check:
+        print("cz: (--check) nic jsem nezapsal; výše je, co by update stáhl.")
+        return
+
+    updated, unchanged = [], []
+    for fn in files:
+        url = f"https://raw.githubusercontent.com/{repo}/{ref}/{fn}"
+        try:
+            blob = _http_get(url)
+        except urllib.error.URLError as e:
+            die(f"stažení {fn} selhalo ({url}): {e}")
+        new = blob.decode("utf-8")
+        if fn.endswith(".py") or fn == "cz":     # sanity: nerozbij nástroj nevalidním Pythonem
+            try:
+                compile(new, fn, "exec")
+            except SyntaxError as e:
+                die(f"stažený {fn} není validní Python ({e}) — ruším, nic jsem nepřepsal")
+        target = os.path.join(here, fn)
+        old = R.read(target) if os.path.exists(target) else None
+        if old == new:
+            unchanged.append(fn); continue
+        mode = os.stat(target).st_mode if os.path.exists(target) else None
+        R.atomic_write(target, new)
+        if mode is not None:
+            os.chmod(target, mode)               # zachovej práva (spustitelnost cz)
+        updated.append(fn)
+
+    if updated:
+        print(f"cz: ✔ aktualizováno na {target_label}: {', '.join(updated)}"
+              + (f"   (beze změny: {', '.join(unchanged)})" if unchanged else ""))
+        if any(f in updated for f in _TOOL_CORE):
+            print("    (nástroj se přepsal za běhu — příští `cz`/`runner.py` už poběží z nové verze.)")
+    else:
+        print(f"cz: ✔ vše už odpovídá {target_label} — nic neměněno.")
+
+
 def main():
     p = argparse.ArgumentParser(prog="cz", description="Living Checklist Loop — lidský CLI vstup")
     p.add_argument("-f", "--file", default="CHECKLIST.md", help="cesta k checklistu")
     p.add_argument("--as", dest="as_", help="autor pro deník (nebo CZ_AUTHOR)")
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    sub.add_parser("check")
+    s = sub.add_parser("check")
+    s.add_argument("--since", metavar="REF",
+                   help="ověř i jako KOLO proti podobě v git ref (např. HEAD~1): "
+                        "round +1, neměnná ID, append-only deník, nevisící zámek")
     sub.add_parser("next")
     s = sub.add_parser("add"); s.add_argument("name"); s.add_argument("-s", "--section", required=True)
     s.add_argument("--why"); s.add_argument("--dep")
+    s.add_argument("--force", action="store_true",
+                   help="přidej i přes živý zámek kola (vědomé riziko kolize)")
     s = sub.add_parser("done"); s.add_argument("id"); s.add_argument("--proof", required=True)
     s = sub.add_parser("block"); s.add_argument("id"); s.add_argument("--blocker", required=True)
     s = sub.add_parser("ask"); s.add_argument("id"); s.add_argument("-q", action="append", required=True)
     s = sub.add_parser("dispute"); s.add_argument("id"); s.add_argument("--why", required=True)
     s = sub.add_parser("split"); s.add_argument("id"); s.add_argument("--into", required=True)
+    s.add_argument("--into-file", action="store_true", dest="into_file",
+                   help="děti do subchecklistu czechlist/<id>-<slug>.md (rodič → [>↑], "
+                        "tečkovaná ID z řady rodiče, globální next-id nedotčen)")
     s = sub.add_parser("report"); s.add_argument("text")
     s = sub.add_parser("resolve"); s.add_argument("text"); s.add_argument("--version"); s.add_argument("--note")
     s = sub.add_parser("diary"); s.add_argument("text")
+    s = sub.add_parser("lock", help="zámek kola (bere ho ten, kdo kolo pouští)")
+    s.add_argument("action", choices=["take", "release", "status"], nargs="?", default="status")
+    s.add_argument("--agent", help="tvoje identita, např. '#031 Fable 5'")
+    s.add_argument("--round", help="cíl zámku, např. R11 (výchozí: round+1)")
     s = sub.add_parser("sync", aliases=["init"]); s.add_argument("--name")
     s.add_argument("--lang", default="cs"); s.add_argument("--force", action="store_true")
     sub.add_parser("doctor")
+    s = sub.add_parser("stats", help="stav checklistu + co hoří na call (read-only)")
+    s.add_argument("--json", action="store_true",
+                   help="strojový výstup pro orchestrátor (stejná data jako lidský)")
+    s = sub.add_parser("log", help="posledních N řádků Logu / append řádku bez ručních kotev")
+    s.add_argument("line", nargs="?", help="řádek k appendu na konec ## Log (bez něj: čtení)")
+    s.add_argument("--tail", type=int, metavar="N", help="vypiš posledních N řádků (výchozí 10)")
+    sub.add_parser("last", help="poslední uzavřená položka ([x]/[?]) s proof/verify")
+    s = sub.add_parser("update")
+    s.add_argument("--repo", help=f"upstream owner/repo (výchozí {CZ_REPO})")
+    s.add_argument("--ref", help="přišpendli konkrétní tag/větev/commit (přeskočí porovnání verzí)")
+    s.add_argument("--check", action="store_true", help="jen zjisti, co by se stáhlo; nic nezapiš")
+    s.add_argument("--force", action="store_true", help="přepiš i když nemáš starší verzi")
 
     a = p.parse_args()
-    if a.cmd not in ("sync", "init", "doctor") and not os.path.exists(a.file):
+    if a.cmd not in ("sync", "init", "doctor", "update") and not os.path.exists(a.file):
         die(f"soubor {a.file} neexistuje (jsi ve složce projektu? použij -f, nebo `cz sync`)")
     {"check": cmd_check, "next": cmd_next, "add": cmd_add, "done": cmd_done,
      "block": cmd_block, "ask": cmd_ask, "dispute": cmd_dispute, "split": cmd_split,
      "report": cmd_report, "resolve": cmd_resolve, "diary": cmd_diary,
-     "sync": cmd_sync, "init": cmd_sync, "doctor": cmd_doctor}[a.cmd](a.file, a)
+     "lock": cmd_lock, "sync": cmd_sync, "init": cmd_sync, "doctor": cmd_doctor,
+     "stats": cmd_stats, "log": cmd_log, "last": cmd_last,
+     "update": cmd_update}[a.cmd](a.file, a)
 
 
 if __name__ == "__main__":

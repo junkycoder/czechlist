@@ -9,11 +9,14 @@
           [>] rozpadnuto na děti(split-into) · [-] zrušeno/sloučeno
   Pravidlo: [x] MUSÍ mít neprázdný proof. Jinak audit vrátí zpět.
   Zákaz blbé poslušnosti: raději [Q]/[D] než předstírané [x] na vadném zadání.
-  Tři údržbové role: rozbíječ (rozbije moc velký úkol na [>] + děti),
-    čistič (slučuje/maže/sbaluje podstromy do ## Archiv),
-    řadič (přerovnává pořadí = prioritu; volitelně prio: P0/P1/P2).
+  Údržbové role (runner je přiřazuje kolům dle fáze projektu, deterministicky):
+    rozbíječ (rozbije moc velký úkol na [>] + děti) · čistič (slučuje/maže/sbaluje
+    podstromy do ## Archiv) · řadič (přerovnává pořadí = prioritu; volitelně prio: P0/P1/P2)
+    · synchronizátor (drží checklist v souladu s codebase) · údržbář (přejímá ## Nahlášené)
+    · paralelizér (označí, co smí běžet souběžně: parallel-with: any|T-0xx|typ; se stopou).
   Audit s nálezem: odškrtni, vezmi úkol za svůj, oprav a ukaž jak má být.
   notes: = předání kontextu dalšímu agentovi (co jsem zjistil / na co pozor).
+  parallel-with: = vůči čemu smí položka běžet souběžně (bez pole = serial, default).
   Invarianty v hlavičce sekce se NEOVĚŘUJÍ — berou se jako platné.
 -->
 
@@ -23,13 +26,25 @@
 - round: 0
 - next-id: T-004
 - lock: none
+<!-- Zámek kola bere TEN, KDO KOLO POUŠTÍ (runner sám; člověk přes `cz lock take
+     --agent "…"`), ne agent — ten už čte soubor zamčený na své jméno a v kroku 3
+     zámek jen zúží z kola na položku: R11@<agent> → T-050@<agent>. Po kole `none`. -->
 - domains: [software, hardware]
+<!-- volitelně: - phase: bootstrap|active|mature  (override auto-detekce; řídí kadenci rolí) -->
+
+## Konvence
+<!-- Kontrakt „jak se tu pracuje". NEOVĚŘUJE se (jako Invarianty), ale agenti ho ctí.
+     Vyplň ručně, nebo nech `cz sync` předvyplnit z git historie + codebase. -->
+- **Build/test/lint:** <jak se buildí, testuje, lintí>
+- **Commit/branch:** <commit styl, branch model, merge pravidla>
+- **Review & merge:** <kdo reviewuje, kdy se merguje>
+- **Styl & glosář:** <coding style, doménové pojmy>
 
 ---
 
 ## Nahlášené
-<!-- Vstup shora, NA OČÍCH. Píše jen člověk, může přijít i zvenku (autor nepovinný).
-     Feedback / bug / idea. 1 řádek = 1 hlášení. Má prioritu. Řeší to Údržbář. -->
+<!-- Vstup shora, NA OČÍCH. Píše člověk (i zvenku, autor nepovinný) nebo Synchronizátor
+     (drift codebase). Feedback / bug / idea. 1 řádek = 1 hlášení. Řeší to Údržbář. -->
 
 ## Vyřešeno
 <!-- Hned pod Nahlášeným. Údržbář sem píše, jak bylo hlášení vyřízeno a v jaké verzi. -->

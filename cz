@@ -12,6 +12,9 @@ Příklady:
   cz sync                        # audit codebase → CHECKLIST.md (na existujícím: drift report)
   cz doctor                      # info o projektu + stav integrace czechlistu
   cz stats                       # stav checklistu jedním pohledem + co hoří (na call)
+  cz stats --json                # totéž strojově (pro orchestrátor)
+  cz log --tail 10               # posledních 10 kol bez čtení celého souboru
+  cz last                        # poslední uzavřená položka s proof/verify (audit kola)
   cz update                      # aktualizuj nástroj czechlist na novější verzi z upstreamu
   cz update --check              # jen zjisti, jestli je novější (nic nezapíše)
   cz check
@@ -22,6 +25,7 @@ Příklady:
   cz ask  T-016 -q "jaký limit?" -q "na IP nebo účet?"
   cz dispute T-020 --why "koliduje s INV-1"
   cz split T-014 --into "login;reset;redis counter"
+  cz split T-024 --into "migrace;filtry;menu" --into-file  # → [>↑] subchecklist czechlist/T-024-*.md
   cz report "Login občas 500 po tokenu"
   cz resolve "Login 500" --version 0.4.1 --note "viz T-031"
   cz diary "reopen T-011, backoff neměl strop"
@@ -308,10 +312,59 @@ def cmd_dispute(path, a):
     commit(path, replace_block(text, a.id, blk), f"dispute {a.id}")
 
 
+def _slugify(name, max_len=40):
+    """ascii slug z názvu položky pro jméno subchecklistu (Addendum A.2)."""
+    tbl = str.maketrans("áčďéěíňóřšťúůýž", "acdeeinorstuuyz")
+    s = re.sub(r"[*_`#()\[\]{}]", "", name.lower()).translate(tbl)
+    s = re.sub(r"[^a-z0-9]+", "-", s).strip("-")
+    return s[:max_len].rstrip("-") or "rozpad"
+
+
+def _split_into_file(path, a, parts):
+    """--file: děti do subchecklistu czechlist/<id>-<slug>.md (SPEC-linked-umbrella).
+    Tečkovaná ID z VLASTNÍ řady rodiče (T-140.1…) — globální next-id zůstává volný
+    pro vlastníka checklistu (kolize při běžícím kole byla reálná bolest, viz
+    CZECHLIST_FEEDBACK.md bod 2). Rodič přejde na [>↑]; cestu řeší jméno souboru."""
+    text = R.read(path)
+    span = item_block_span(text, a.id)
+    if not span:
+        die(f"{a.id} nenalezeno")
+    root = R.umbrella_root(path)
+    if R.umbrella_candidates(a.id, root):
+        die(f"subchecklist pro {a.id} už existuje: "
+            f"{R.UMBRELLA_DIR}/{R.umbrella_candidates(a.id, root)[0]}")
+    head = text[span[0]:span[1]].strip().splitlines()[0]
+    name = re.sub(rf"^\s*- \[(?:{R.STATE_ALT})\]\s+`{re.escape(a.id)}`\s*", "", head).strip()
+    kids = [(f"{a.id}.{n}", part) for n, part in enumerate(parts, 1)]
+    base = os.path.basename(path)
+    childblocks = "\n\n".join(
+        f"- [ ] `{nid}` {nm}\n  - why: —\n  - depends-on: —\n  - proof:" for nid, nm in kids)
+    sub = (f"# {a.id} — {name or 'rozpad'}\n\n"
+           f"Subchecklist k `{a.id}` v [`../{base}`](../{base}). "
+           f"Rodič drží why + zadání + invarianty; tady jsou KROKY.\n\n"
+           f"## Meta\n- parent: {a.id}\n- next-id: {a.id}.{len(kids) + 1}\n- lock: none\n\n"
+           f"---\n\n{childblocks}\n")
+    subdir = os.path.join(root, R.UMBRELLA_DIR)
+    subpath = os.path.join(subdir, f"{a.id}-{_slugify(name)}.md")
+    blk = set_state(text[span[0]:span[1]], R.UMBRELLA_LINKED)
+    newtext = replace_block(text, a.id, blk)
+    errs = [f"[sub] {e}" for e in R.lint(sub)] + R.lint(newtext, path)
+    if errs:                       # obě strany zkontroluj DŘÍV, než cokoli zapíšeš
+        print("cz: split --file ZAMÍTNUT — porušil by konvence:")
+        [print(f"   - {e}") for e in errs]
+        sys.exit(1)
+    os.makedirs(subdir, exist_ok=True)
+    R.atomic_write(subpath, sub)   # napřed dítě, ať commit rodiče nehlásí W-UMBRELLA-MISSING
+    commit(path, newtext,
+           f"split {a.id} → [>↑] {os.path.relpath(subpath, root)} ({len(kids)} dětí)")
+
+
 def cmd_split(path, a):
     parts = [p.strip() for p in a.into.split(";") if p.strip()]
     if len(parts) < 2:
         die("split --into \"a;b\" potřebuje aspoň dvě části")
+    if getattr(a, "into_file", False):
+        return _split_into_file(path, a, parts)
     text = R.read(path)
     kids = []
     for name in parts:
@@ -1173,6 +1226,9 @@ def main():
     s = sub.add_parser("ask"); s.add_argument("id"); s.add_argument("-q", action="append", required=True)
     s = sub.add_parser("dispute"); s.add_argument("id"); s.add_argument("--why", required=True)
     s = sub.add_parser("split"); s.add_argument("id"); s.add_argument("--into", required=True)
+    s.add_argument("--into-file", action="store_true", dest="into_file",
+                   help="děti do subchecklistu czechlist/<id>-<slug>.md (rodič → [>↑], "
+                        "tečkovaná ID z řady rodiče, globální next-id nedotčen)")
     s = sub.add_parser("report"); s.add_argument("text")
     s = sub.add_parser("resolve"); s.add_argument("text"); s.add_argument("--version"); s.add_argument("--note")
     s = sub.add_parser("diary"); s.add_argument("text")
