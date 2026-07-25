@@ -85,7 +85,10 @@ hotovo.
   Stavitele o tier níž. Runner jen doporučí (je model-agnostický), routuje lead.
 - **Git-friendly, volitelně** — Issues→úkoly, PR validované přes CI (`--check`),
   Actions/Artifacts; `gh`/API/MCP; secrets v `.env.local`; lineární historie.
-- **CLI `cz`** — lidský vstup s realtime validací (`cz add/done/report/diary…`).
+- **Obousměrně na providera** — `cz issue` (přes `provider.py`, bez závislostí):
+  otevři/zavři/komentuj (vč. emoji) a hlavně **odkazuj** na gitea/github; náhled
+  napřed, styl komentářů drží `compose()`. Viz [`docs/design/PROVIDER.md`](docs/design/PROVIDER.md).
+- **CLI `cz`** — lidský vstup s realtime validací (`cz add/done/report/diary/issue…`).
 - **Fail fast, fail cheap** — smyčka se ukončí hned, jak přestane dávat smysl
   (deadlock, stagnace, thrash, stará otázka/spor, rozpočet), ještě před voláním
   agenta.
@@ -152,7 +155,8 @@ Obě běží přes skutečný `runner.py`, takže zároveň ověřují validaci 
 
 ```
 runner.py                 model-agnostický runner (smyčka + validace + fail-fast + --check lint)
-cz                        CLI pro lidský vstup s realtime validací (vč. `cz sync`/`cz doctor`/`cz stats`/`cz log`/`cz last`)
+cz                        CLI pro lidský vstup s realtime validací (vč. `cz sync`/`cz doctor`/`cz stats`/`cz log`/`cz last`/`cz issue`)
+provider.py               klient gitea/github (bez závislostí): `cz issue` open/close/comment/odkaz; styl přes compose()
 CHECKLIST.template.md      prázdná šablona k okamžitému použití
 LICENSE                    MIT
 .env.local.example         vzor pro tokeny (zkopíruj na .env.local, negituje se)
@@ -167,6 +171,7 @@ docs/                     uživatelská dokumentace
   design/                 návrhové dokumenty (pro toho, kdo chce rozumět mechanismu)
     SPEC.md               celý návrh mechanismu
     PITCH.md              krátký pitch
+    PROVIDER.md           napojení na gitea/github přes API (`cz issue`) + kontrakt stylu komentářů
 tests/                    živé self-testy (běží přes skutečný runner.py)
   demo_mnauzilla.py       důkaz, ratchet, [Q]/[D], fail-fast
   demo_strom.py           rozpad → konsolidace

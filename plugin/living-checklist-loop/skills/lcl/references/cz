@@ -29,6 +29,10 @@ Příklady:
   cz report "Login občas 500 po tokenu"
   cz resolve "Login 500" --version 0.4.1 --note "viz T-031"
   cz diary "reopen T-011, backoff neměl strop"
+  cz issue whoami                # ověř token na providera (gitea/github)
+  cz issue comment 42 "Rate-limit drží." --kind oprava --where "Nastavení → Security" --closes 42
+  cz issue open "Reset hesla přes e-mail" --kind navrh   # náhled; odešle až --yes
+  cz issue permalink runner.py:82-99   # trvalý odkaz na řádky kódu
 """
 import argparse, datetime as dt, importlib.util, json, os, re, subprocess, sys
 import urllib.error, urllib.request
@@ -46,6 +50,23 @@ def _load_runner():
     sys.exit("cz: nenašel jsem runner.py vedle sebe ani v ../")
 
 R = _load_runner()
+
+# provider.py se načítá LÍNĚ (jen když dojde na `cz issue`) — je volitelný,
+# `cz add/done/…` musí fungovat i bez něj.
+_PROVIDER_MOD = None
+def _load_provider():
+    global _PROVIDER_MOD
+    if _PROVIDER_MOD is not None:
+        return _PROVIDER_MOD
+    here = os.path.dirname(os.path.abspath(__file__))
+    for cand in (os.path.join(here, "provider.py"),
+                 os.path.join(here, "..", "provider.py")):
+        if os.path.exists(cand):
+            spec = importlib.util.spec_from_file_location("provider", cand)
+            mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)
+            _PROVIDER_MOD = mod
+            return mod
+    die("provider.py chybí (patří k czechlistu) — stáhne ho `cz update`")
 
 
 def die(msg): sys.exit(f"cz: {msg}")
@@ -784,6 +805,24 @@ def _dialect(text, root):
     return g
 
 
+def _provider_status(root):
+    """Jednořádkový stav napojení na providera. Read-only, NIKDY nespadne
+    (doctor je diagnostika — chybějící provider.py/git/remote není chyba)."""
+    try:
+        PV = _load_provider()
+    except SystemExit:
+        return "provider.py chybí — stáhne ho `cz update`"
+    try:
+        PV.load_env()
+        rem = PV.detect_remote(cwd=root)
+        if not rem:
+            return "remote nezjištěn (bez originu) — `cz issue` chce git remote"
+        tok = "token ✔" if PV.token_for(rem.kind) else "token chybí (.env.local)"
+        return f"{rem.kind} {rem.slug}  ({tok}; `cz issue`)"
+    except Exception as e:                       # diagnostika se nesmí zaseknout
+        return f"nedostupné ({type(e).__name__})"
+
+
 def cmd_doctor(path, a):
     """Info o projektu + stav integrace czechlistu. Čistě read-only (diagnostika)."""
     root = os.path.dirname(os.path.abspath(path)) or "."
@@ -816,6 +855,7 @@ def cmd_doctor(path, a):
           f"check: {'✔ OK' if not errs else f'{len(errs)} nálezů'}")
     grown = _dialect(text, root)
     print(f"    dialekt:  {'vrostlý — ' + ', '.join(grown) if grown else 'základní (skeleton)'}")
+    print(f"    provider: {_provider_status(root)}")
     if errs:
         v = f"má {len(errs)} nálezů z `cz check` — dorovnej je"
     elif round_no > 0:
@@ -1110,7 +1150,7 @@ def cmd_last(path, a):
 # přepíše lokální kopie nástroje. NEsahá na CHECKLIST.md ani na kód projektu — jen na sebe.
 CZ_REPO = "junkycoder/czechlist"
 _TOOL_CORE = ("cz", "runner.py")            # jádro nástroje — aktualizuje se vždy
-_TOOL_OPTIONAL = ("living-checklist-loop.plugin", "CHECKLIST.template.md")  # jen když už v repu jsou
+_TOOL_OPTIONAL = ("provider.py", "living-checklist-loop.plugin", "CHECKLIST.template.md")  # jen když už v repu jsou
 
 
 def _http_get(url, accept=None):
@@ -1206,6 +1246,123 @@ def cmd_update(path, a):
         print(f"cz: ✔ vše už odpovídá {target_label} — nic neměněno.")
 
 
+# --------- issue: obousměrné napojení na providera (gitea/github) ---------
+def _provider_ctx(a, need_token=False):
+    """Připrav (PV modul, Provider instance, Remote). Načte .env.local, zjistí
+    remote z gitu (nebo z --remote), doplní token. Bez remote nemá cenu pokračovat."""
+    PV = _load_provider()
+    PV.load_env(getattr(a, "env", None) or ".env.local")
+    remote = PV.detect_remote(url=getattr(a, "remote", None))
+    if not remote:
+        die("nezjistil jsem remote — jsi v git repu s originem? "
+            "(nebo předej `--remote <url>`)")
+    tok = PV.token_for(remote.kind)
+    if need_token and not tok:
+        env = "GITHUB_TOKEN" if remote.kind == "github" else "GITEA_TOKEN"
+        die(f"chybí token pro {remote.kind} — dej ho do .env.local ({env}=…)")
+    return PV, PV.Provider(remote, token=tok), remote
+
+
+def _issue_refs(prov, a):
+    refs = []
+    if getattr(a, "closes", None):
+        refs.append(prov.closes(a.closes))
+    for r in (getattr(a, "ref", None) or []):
+        refs.append(r if r.startswith(("#", "http")) or "#" in r else f"#{r}")
+    return refs
+
+
+def _preview(remote, action, target=None, body=None, warns=None, send_hint=None):
+    print(f"cz issue — náhled (NEODESLÁNO; přidej --yes)")
+    tgt = f"  (issue #{target})" if target else ""
+    print(f"  cíl:   {remote.kind} {remote.slug}{tgt}")
+    print(f"  akce:  {action}")
+    if body is not None:
+        print("  tělo:")
+        for ln in body.splitlines():
+            print(f"    {ln}")
+    for code, msg in (warns or []):
+        print(f"  ⚠ styl {code}: {msg}")
+    if send_hint:
+        print(f"  odeslat: {send_hint}")
+
+
+def cmd_issue(path, a):
+    act = a.iaction
+    # --- čistě lokální akce (bez sítě, bez tokenu) ---
+    if act == "link":
+        PV, prov, remote = _provider_ctx(a)
+        print(prov.ref(a.number))
+        print(prov.ref(a.number, remote.slug))
+        print(prov.closes(a.number))
+        return
+    if act == "permalink":
+        PV, prov, remote = _provider_ctx(a)
+        m = re.match(r"^(.+?)(?::(\d+)(?:-(\d+))?)?$", a.spec)
+        fpath, line, end = m.group(1), m.group(2), m.group(3)
+        print(prov.permalink(fpath, int(line) if line else None,
+                             int(end) if end else None, commit=getattr(a, "commit", None)))
+        return
+    if act == "whoami":
+        PV, prov, remote = _provider_ctx(a, need_token=True)
+        u = prov.me()
+        print(f"cz issue — {remote.kind} {remote.host}: přihlášen jako "
+              f"{u.get('login') or u.get('username') or '?'} "
+              f"(id {u.get('id','?')})")
+        return
+
+    # --- mutující akce: náhled napřed, odeslání až na --yes ---
+    yes = getattr(a, "yes", False)
+    PV, prov, remote = _provider_ctx(a, need_token=yes)
+
+    if act == "open":
+        title = a.title
+        if a.kind:
+            title = f"{PV.KIND_EMOJI.get(a.kind, '')} {title}".strip()
+        body = a.body or ""
+        if not yes:
+            _preview(remote, "open issue", body=f"{title}\n\n{body}".strip(),
+                     send_hint=f'cz issue open "{a.title}" --yes')
+            return
+        r = prov.open_issue(title, body, labels=a.label or None)
+        print(f"cz issue — ✔ založeno #{r.get('number')}  {r.get('html_url','')}")
+        return
+
+    if act in ("comment", "close", "reopen"):
+        num = a.number
+        if act == "reopen":
+            if not yes:
+                _preview(remote, "reopen", target=num,
+                         send_hint=f"cz issue reopen {num} --yes"); return
+            prov.reopen_issue(num); print(f"cz issue — ✔ #{num} znovu otevřeno 🔓"); return
+
+        if act == "close":
+            if not yes:
+                _preview(remote, f"close ({a.reason})", target=num,
+                         send_hint=f"cz issue close {num} --yes"); return
+            prov.close_issue(num, reason=a.reason)
+            print(f"cz issue — ✔ #{num} zavřeno ({a.reason}) ✅"); return
+
+        # comment
+        refs = _issue_refs(prov, a)
+        body, warns = PV.compose(a.kind, a.text, where=a.where, refs=refs,
+                                 media=a.media or None, sign=a.sign)
+        if not yes:
+            hint = f'cz issue comment {num} "…" --yes' + (" (+ --close)" if a.close else "")
+            _preview(remote, "comment" + (" + close" if a.close else ""),
+                     target=num, body=body, warns=warns, send_hint=hint)
+            return
+        c = prov.comment(num, body)
+        out = f"cz issue — ✔ komentář na #{num}  {c.get('html_url','')}"
+        if a.close:
+            prov.close_issue(num, reason=a.reason)
+            out += f"  · zavřeno ({a.reason}) ✅"
+        print(out)
+        for code, msg in warns:            # varování ukaž i po odeslání (poradní)
+            print(f"  ⚠ styl {code}: {msg}")
+        return
+
+
 def main():
     p = argparse.ArgumentParser(prog="cz", description="Living Checklist Loop — lidský CLI vstup")
     p.add_argument("-f", "--file", default="CHECKLIST.md", help="cesta k checklistu")
@@ -1252,15 +1409,50 @@ def main():
     s.add_argument("--check", action="store_true", help="jen zjisti, co by se stáhlo; nic nezapiš")
     s.add_argument("--force", action="store_true", help="přepiš i když nemáš starší verzi")
 
+    # --- issue: napojení na providera (gitea/github); náhled napřed, --yes odešle ---
+    si = sub.add_parser("issue", help="gitea/github: otevři/zavři/komentuj/odkaž (náhled napřed)")
+    icommon = argparse.ArgumentParser(add_help=False)   # sdílené volby (jdou i za akcí)
+    icommon.add_argument("--remote", help="přebij URL originu (jinak z gitu)")
+    icommon.add_argument("--env", help="cesta k .env.local (výchozí ./.env.local)")
+    isub = si.add_subparsers(dest="iaction", required=True)
+    for name in ("open", "comment", "close", "reopen", "link", "permalink", "whoami"):
+        q = isub.add_parser(name, parents=[icommon])
+        if name == "open":
+            q.add_argument("title"); q.add_argument("--body", default="")
+            q.add_argument("--label", action="append"); q.add_argument("--kind")
+            q.add_argument("--yes", action="store_true")
+        elif name == "comment":
+            q.add_argument("number", type=int); q.add_argument("text")
+            q.add_argument("--kind", help="navrh|oprava|otazka|odpoved|stav|verify (řídí emoji)")
+            q.add_argument("--where", help="návod: KAM kliknout / CO chceš")
+            q.add_argument("--closes", type=int, help="přidá `Closes #N`")
+            q.add_argument("--ref", action="append", help="další odkaz (#N / owner/repo#N / URL)")
+            q.add_argument("--media", action="append", help="URL obrázku/gifu (→ ![](url))")
+            q.add_argument("--sign", help="podpis, např. 'Agent #007 Opus'")
+            q.add_argument("--close", action="store_true", help="po komentáři issue zavři")
+            q.add_argument("--reason", default="completed", help="completed|not_planned")
+            q.add_argument("--yes", action="store_true")
+        elif name == "close":
+            q.add_argument("number", type=int)
+            q.add_argument("--reason", default="completed", help="completed|not_planned")
+            q.add_argument("--yes", action="store_true")
+        elif name == "reopen":
+            q.add_argument("number", type=int); q.add_argument("--yes", action="store_true")
+        elif name == "link":
+            q.add_argument("number", type=int)
+        elif name == "permalink":
+            q.add_argument("spec", help="cesta[:řádek[-konec]], např. runner.py:82-99")
+            q.add_argument("--commit", help="commit SHA (výchozí HEAD)")
+
     a = p.parse_args()
-    if a.cmd not in ("sync", "init", "doctor", "update") and not os.path.exists(a.file):
+    if a.cmd not in ("sync", "init", "doctor", "update", "issue") and not os.path.exists(a.file):
         die(f"soubor {a.file} neexistuje (jsi ve složce projektu? použij -f, nebo `cz sync`)")
     {"check": cmd_check, "next": cmd_next, "add": cmd_add, "done": cmd_done,
      "block": cmd_block, "ask": cmd_ask, "dispute": cmd_dispute, "split": cmd_split,
      "report": cmd_report, "resolve": cmd_resolve, "diary": cmd_diary,
      "lock": cmd_lock, "sync": cmd_sync, "init": cmd_sync, "doctor": cmd_doctor,
      "stats": cmd_stats, "log": cmd_log, "last": cmd_last,
-     "update": cmd_update}[a.cmd](a.file, a)
+     "update": cmd_update, "issue": cmd_issue}[a.cmd](a.file, a)
 
 
 if __name__ == "__main__":

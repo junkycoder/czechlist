@@ -22,6 +22,26 @@ Přes `gh` (GitHub CLI), vlastní API, nebo MCP konektor. **Tokeny** si dej do
 `.env.local` (v `.gitignore`, nikdy do commitu — sedí na invariant „žádný secret
 v gitu"). Vzor je v `.env.local.example`.
 
+## Obousměrně: `cz issue` (gitea / github přes API)
+
+Vstup „Issue → úkol" je jen jeden směr. Zpátky ven umí czechlist přes
+**`provider.py`** (klient bez závislostí, GitHub i Gitea jedním rozhraním) a
+lidský vstup **`cz issue`**: otevřít / zavřít / znovu otevřít / aktualizovat /
+**komentovat** (vč. emoji) a hlavně **odkazovat** (`#N`, `Closes #N`, trvalý
+permalink na řádek kódu). Přílohy (screenshot/gif) poctivě podle providera
+(Gitea přímo, GitHub přes release asset).
+
+```bash
+cz issue whoami                              # ověř token
+cz issue comment 42 "Rate-limit drží." --kind oprava --where "Nastavení → Security" --closes 42
+cz issue permalink runner.py:82-99           # trvalý odkaz na řádky kódu
+```
+
+**Náhled napřed:** mutující akce bez `--yes` jen ukážou, co by odešly (veřejný
+komentář je citlivá operace). Styl komentářů (krátce, česky, emoji, návod „kam
+kliknout", žádné patolízalství) drží `compose()`. Celý návrh a kontrakt stylu:
+[`design/PROVIDER.md`](design/PROVIDER.md).
+
 ## Trunk-based, žádné PR
 
 **Jeden trunk (`main`), žádné PR.** Vývoj je trunk-based: krátké změny se integrují

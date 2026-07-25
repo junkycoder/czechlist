@@ -182,6 +182,13 @@ For quick human edits with real-time validation, use the `references/cz` CLI
 (`cz sync/doctor/add/done/report/resolve/diary/split/check/next`). For CI, `runner.py --check`
 lints a single file against format and conventions.
 
+To talk back to gitea/github, use `cz issue` (via `references/provider.py`, no
+dependencies): open/close/comment (with emoji) and — mainly — reference
+(`#N`, `Closes #N`, permanent code permalinks). Mutating actions preview first;
+`--yes` sends. Comment style (short, emoji, "where to click", no bootlicking) is
+held by `compose()`. Token goes in `.env.local` (`GITHUB_TOKEN`/`GITEA_TOKEN`),
+never in git. Full design: repo `docs/design/PROVIDER.md`.
+
 See `references/EXAMPLE.md` for a filled checklist showing every state, proofs,
 verify steps, invariants, notes, `[Q]`/`[D]`, the top `## Nahlášené`/`## Vyřešeno`
 sections, and the `## Deník`.
