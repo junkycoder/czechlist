@@ -1607,6 +1607,281 @@ def cmd_stats(path, a):
         print("  ✔ nic nehoří — žádný spor, otázka, blokace ani hlášení. Smyčka může běžet.")
 
 
+# --------- slim: zeštíhlení souboru jako FUNKCE NÁSTROJE, ne jednorázový skript ---------
+# R259 (mBlue, 30. 7. 2026) zmenšil CHECKLIST.md 570 → 226 KB jednorázovým skriptem
+# napsaným v projektu. Klíčová znalost z jeho logu: dělal to STRUKTURÁLNÍ PARSER (blok
+# položky končí na prvním neodsazeném neprázdném řádku), NE dělení podle položek —
+# „přesně proto, že tak 29.–30. 7. zmizelo 8 z 13 sekcí". Ta znalost žila v jednom
+# logovém řádku jednoho projektu. Tady je z ní kód a testy.
+
+
+def _size(n):
+    """Velikost lidsky. U malých souborů má „0 KB" vedle „−73 %" nulovou vypovídací
+    hodnotu — a `cz slim` se pouští právě tehdy, když na číslech záleží."""
+    return f"{n / 1024:.0f} KB" if n >= 10 * 1024 else f"{n} B"
+
+
+def structural_span(text, start):
+    """Konec bloku, který začíná na `start`: PRVNÍ neodsazený neprázdný řádek.
+
+    Tohle je ten rozdíl, na kterém stojí celý slim. `item_block_span` končí na výčtu
+    značek (`- [`, `## `, `> `, `---`); cokoli jiného v prvním sloupci — nadpis `###`,
+    tučný odstavec, tabulka — by přeteklo do bloku a odstěhovalo se s ním pryč. Přesně
+    takhle v mBlue zmizelo 8 ze 13 sekcí i s invarianty."""
+    nl = text.find("\n", start)
+    if nl == -1:
+        return len(text)
+    pos = nl + 1
+    while pos < len(text):
+        eol = text.find("\n", pos)
+        eol = len(text) if eol == -1 else eol
+        line = text[pos:eol]
+        if line.strip() and not line[:1].isspace():
+            return pos
+        pos = eol + 1
+    return len(text)
+
+
+def _slim_items(text):
+    """[(id, stav, začátek, konec, blok)] přes strukturální parser."""
+    out = []
+    for m in re.finditer(rf"(?m)^- \[({R.STATE_ALT})\] `({R.ID_PATTERN})`", text):
+        end = structural_span(text, m.start())
+        out.append((m.group(2), m.group(1), m.start(), end, text[m.start():end]))
+    return out
+
+
+def _desc_lines(text):
+    """Popisné `>` řádky MIMO bloky položek — tady žijí invarianty a Definition of Done.
+    Slim se jich nesmí dotknout ani omylem."""
+    spans = [(s, e) for (_i, _st, s, e, _b) in _slim_items(text)]
+    out = []
+    for m in re.finditer(r"(?m)^>.*$", text):
+        if not any(s <= m.start() < e for s, e in spans):
+            out.append(m.group(0).rstrip())
+    return out
+
+
+def _fingerprint(text):
+    """Otisk toho, co slim NESMÍ změnit (verifikace R259)."""
+    import hashlib
+
+    def sha(xs):
+        return hashlib.sha256("\n".join(xs).encode()).hexdigest()[:16]
+
+    secs = [m.group(0).strip() for m in re.finditer(r"(?m)^##\s+\S.*$", text)]
+    desc = _desc_lines(text)
+    ids = [i for (i, _s, _a, _b, _c) in _slim_items(text)]
+    return {
+        "sekce (počet + pořadí)": f"{len(secs)}·{sha(secs)}",
+        "popisné `>` řádky": f"{len(desc)}·{sha(desc)}",
+        "invarianty INV-": sha([l for l in desc if "INV-" in l]),
+        "Definition of Done": str(sum(1 for l in desc if "Definition of Done" in l)),
+        "ID položek (počet + pořadí)": f"{len(ids)}·{sha(ids)}",
+    }
+
+
+def _stats_fingerprint(path, text):
+    """`cz stats` musí po zeštíhlení hlásit TÁŽ čísla. Počítá se z textu, ne ze souboru."""
+    blocks = _stat_blocks(text)
+    return {
+        "counts": _count_states(blocks),
+        "total": len(blocks),
+        "done": sum(1 for (s, _i, _n, _b) in blocks if s == "x"),
+        "open": sum(1 for (s, _i, _n, _b) in blocks if s in R.OPEN_STATES),
+        "frontier": R.actionable_frontier(text),
+    }
+
+
+def _has_commit_proof(block):
+    """Proof odkazuje na commit? Jen takový blok se smí sbalit — commit přežije,
+    kdežto sbalená analýza/měření je nenávratně pryč (mBlue R63, CZECHLIST_FEEDBACK §4).
+    Táž podmínka drží R-8: proof mimo git slim nikdy nesbalí."""
+    m = re.search(r"(?ms)^[ \t]*- proof:(.*?)(?=^[ \t]*- \w[\w-]*:|\Z)", block)
+    return bool(m) and bool(R._COMMIT_PROOF_RE.search(m.group(1)))
+
+
+SLIM_MIN_BYTES = 400
+# Povinné pole každého stavu (invariant 1). Ve stubu MUSÍ zůstat — ne kvůli lintu,
+# ale proto, že bez něj přestane být z živého souboru poznat, na co položka čeká.
+# Zůstane zkrácené: první řádek + odkaz na plné znění v archivu.
+STATE_REQUIRED_FIELD = {"?": "verify", "!": "blocker", "Q": "questions", "D": "dispute"}
+
+
+def _field_text(block, field):
+    """Hodnota pole i s odsazeným pokračováním (víceřádková pole jsou tu běžná)."""
+    m = re.search(rf"(?m)^[ \t]*- {re.escape(field)}:[ \t]*(.*)$", block)
+    if not m:
+        return ""
+    parts = [m.group(1).strip()]
+    for line in block[m.end():].split("\n")[1:]:
+        if line.strip() and not line[:1].isspace():
+            break
+        if re.match(r"^[ \t]*- [a-z-]+:", line):
+            break
+        if line.strip():
+            parts.append(line.strip().lstrip("-").strip())
+    return " · ".join(p for p in parts if p)
+# Pole, která v živém souboru zůstávají VŽDY — bez nich by položka přestala být
+# položkou a `cz next` by ji nedokázal zařadit do pořadí práce.
+SLIM_KEEP = ("depends-on", "prio", "artifact", "owner", "since", "parent", "split-into")
+
+
+SLIM_MIN_GAIN = 200
+# Kolik musí přesun reálně ušetřit, aby měl smysl. Bez téhle podmínky slim nad už
+# zeštíhleným souborem znovu „přesune" stovku stubů, ušetří 0 B a jen do archivu
+# přisype druhou kopii téhož. Idempotence tady není kosmetika: `cz slim` se pouští
+# opakovaně a každý běh, který nic neušetří, je čisté riziko.
+
+
+def _slim_stub(it, arch):
+    """Jak bude položka vypadat v živém souboru po přesunu. Jedno místo pravdy —
+    plán i zápis musí počítat s TÝMŽ textem, jinak rozvaha lže."""
+    fname = arch[it["done"]]
+    link = f"[{fname}]({fname}#{it['id'].lower().replace('.', '')})"
+    tail = (f"  - proof: sbaleno do archivu → {link}" if it["done"]
+            else f"  - kontext: archiv → {link}")
+    req = []
+    field = STATE_REQUIRED_FIELD.get(it["state"])
+    if field:
+        val = _field_text(it["body"], field)
+        req.append(f"  - {field}: {_short(val, 160) if val else '→ viz archiv'}"
+                   + (f" … plné znění → {link}" if len(val) > 160 else ""))
+    keep_proof = [l for l in it["body"].split("\n")[1:]
+                  if not it["done"] and re.match(r"^[ \t]*- proof:", l)]
+    return "\n".join([it["head"], *it["kept"], *req, *keep_proof[:1], tail]) + "\n"
+
+
+def _slim_plan(path, text, arch):
+    """Co by se přesunulo. Vrací (plán, přeskočené s důvodem).
+
+    Stěhuje se DVOJÍ, a to rozdělení je celá pointa (CZECHLIST_FEEDBACK §4):
+
+    - **hotové** (`[x]`/`[-]`) s proofem, který odkazuje na commit → `archive-done`.
+      Commit přežije, takže sbalení nic neztrácí. Bez commit-proofu se NESBALÍ NIKDY:
+      sbalená analýza nebo měření je nenávratně pryč (mBlue R63) a totéž drží R-8.
+    - **otevřené** (`[Q]`, `[ ]`, `[!]`, `[D]`, `[?]`) s dlouhým kontextem →
+      `archive-live`, s odkazem `kontext:` zpátky. Tohle drží objem: v mBlue před R259
+      byly hotové položky už jen stuby (149 KB z 567), kdežto 42 `[Q]` a spol. vážily
+      ~378 KB. Zadání to popisuje jako „ostatní krátí na místě" — jenže krátit na místě
+      znamená mazat, a mazat se tady nesmí; proto přesun s odkazem, ne ořez."""
+    plan, skipped = [], []
+    for (id_, st, s, e, blk) in _slim_items(text):
+        lines = blk.rstrip("\n").split("\n")
+        if len(blk.encode()) < SLIM_MIN_BYTES:
+            continue
+        if st in (">", R.UMBRELLA_LINKED):
+            continue                       # deštník je rozcestník, ne obsah
+        done = st in ("x", "-")
+        if done and not _has_commit_proof(blk):
+            skipped.append((id_, "hotová, ale proof neodkazuje na commit — "
+                                 "sbalením by se důkaz ztratil"))
+            continue
+        kept = [l for l in lines[1:] if re.match(rf"^[ \t]*- (?:{'|'.join(SLIM_KEEP)}):", l)]
+        it = {"id": id_, "state": st, "done": done, "start": s, "end": e,
+              "head": lines[0], "kept": kept, "body": blk.rstrip()}
+        it["stub"] = _slim_stub(it, arch)
+        it["saved"] = len(blk.encode()) - len(it["stub"].encode())
+        if it["saved"] < SLIM_MIN_GAIN:
+            continue                       # už je to stub, nebo by přesun nic nedal
+        plan.append(it)
+    return plan, skipped
+
+
+def cmd_slim(path, a):
+    """Zeštíhlení souboru s vestavěnou verifikací. Při JAKÉMKOLI rozdílu nezapíše nic."""
+    text = R.read(path)
+    arch = {True: _archive_file(text, "done"), False: _archive_file(text, "live")}
+    plan, skipped = _slim_plan(path, text, arch)
+
+    if not plan:
+        print(f"cz slim: není co přesouvat ({len(_slim_items(text))} položek, "
+              f"{len(skipped)} přeskočeno).")
+        for id_, why in skipped[:10]:
+            print(f"    - {id_}: {why}")
+        return
+
+    new = text
+    moved = []
+    for it in sorted(plan, key=lambda x: -x["start"]):
+        # Hotová položka odkazuje proofem, otevřená kontextem — v obou případech
+        # zůstane v živém souboru řádek, ze kterého jde dohledat celý text.
+        new = new[:it["start"]] + it["stub"] + new[it["end"]:]
+        moved.append(it)
+
+    before_fp, after_fp = _fingerprint(text), _fingerprint(new)
+    diffs = [f"{k}: před {before_fp[k]} → po {after_fp[k]}"
+             for k in before_fp if before_fp[k] != after_fp[k]]
+    # Otisk řekne ŽE se něco ztratilo; tohle řekne CO. Bez toho je hláška
+    # nepoužitelná přesně ve chvíli, kdy je nejvíc potřeba.
+    for label, get in (("sekce", lambda t: [m.group(0).strip()
+                                            for m in re.finditer(r"(?m)^##\s+\S.*$", t)]),
+                       ("popisný řádek", _desc_lines),
+                       ("ID položky", lambda t: [i for (i, *_r) in _slim_items(t)])):
+        lost = [x for x in get(text) if x not in get(new)]
+        if lost:
+            diffs += [f"ztracen{'a' if label == 'sekce' else 'o'} {label}: "
+                      f"{_short(x, 90)}" for x in lost[:5]]
+            if len(lost) > 5:
+                diffs.append(f"… a dalších {len(lost) - 5} × {label}")
+    bs, as_ = _stats_fingerprint(path, text), _stats_fingerprint(path, new)
+    for k in bs:
+        if bs[k] != as_[k]:
+            diffs.append(f"cz stats {k}: před {bs[k]} → po {as_[k]}")
+    errs = R.lint(new, path)
+    if errs:
+        diffs += [f"lint: {e}" for e in errs]
+
+    saved = len(text.encode()) - len(new.encode())
+    n_done = sum(1 for it in moved if it["done"])
+    print(f"cz slim{' --dry-run' if a.dry_run else ''}: "
+          f"{len(moved)} bloků ({n_done} hotových → {arch[True]}, "
+          f"{len(moved) - n_done} otevřených → {arch[False]}), "
+          f"{_size(len(text.encode()))} → {_size(len(new.encode()))} "
+          f"(−{_size(saved)}, −{100 * saved // max(len(text.encode()), 1)} %)")
+    if skipped:
+        print(f"    přeskočeno {len(skipped)} (proof mimo git — sbalit by znamenalo ztratit):")
+        for id_, why in skipped[:5]:
+            print(f"      - {id_}: {why}")
+        if len(skipped) > 5:
+            print(f"      … a dalších {len(skipped) - 5}")
+
+    if diffs:
+        print("cz slim: NEZAPISUJI NIC — verifikace našla rozdíl:")
+        for d in diffs:
+            print(f"    ✘ {d}")
+        sys.exit(1)
+    print("    verifikace: sekce, popisné řádky, invarianty, DoD, ID i cz stats sedí ✔")
+
+    if a.dry_run:
+        print("    (--dry-run: nic nezapsáno)")
+        return
+
+    # Zápis: nejdřív archiv, teprve pak živý soubor. Kdyby to spadlo mezi tím, je lepší
+    # mít text dvakrát než nikde.
+    d = os.path.dirname(os.path.abspath(path)) or "."
+    for it in moved:
+        _archive_put(path, arch[it["done"]], it["id"], _stat_title(it["head"]), it["body"])
+    atexts = {f: R.read(os.path.join(d, f)) for f in set(arch.values())
+              if os.path.exists(os.path.join(d, f))}
+    missing = [it["id"] for it in moved
+               if it["body"].rstrip() not in atexts.get(arch[it["done"]], "")]
+    if missing:
+        print(f"cz slim: NEZAPISUJI NIC — v archivu chybí verbatim {len(missing)} bloků: "
+              f"{missing[:5]}")
+        sys.exit(1)
+    print(f"    archiv: všech {len(moved)} bloků dohledáno verbatim ✔")
+
+    R.atomic_write(path, new)
+    now_kb = -(-len(new.encode()) // 1024)
+    cur = max_kb_of(new)
+    if cur is not None and now_kb < cur:
+        R.atomic_write(path, set_meta(R.read(path), "max-kb", max(R.FILE_MAX_KB_DEFAULT, now_kb)))
+        print(f"    ráčna: max-kb {cur} → {max(R.FILE_MAX_KB_DEFAULT, now_kb)} KB")
+    print(f"cz: OK (slim — {len(moved)} bloků do "
+          f"{' + '.join(sorted(set(arch[it['done']] for it in moved)))})")
+
+
 # --------- log: čtení posledních kol / append řádku bez křehkých kotev ---------
 def _log_section_lines(text):
     """Všechny odrážky z ## Log (nejen '- R…' — patří sem i '- sync · …' zápisy)."""
@@ -1888,6 +2163,9 @@ def main():
                    help=f"strop délky zapisovaného řádku (výchozí {R.LOG_LINE_MAX_CHARS}, "
                         f"nebo `max-log-chars` v ## Meta)")
     sub.add_parser("last", help="poslední uzavřená položka ([x]/[?]) s proof/verify")
+    s = sub.add_parser("slim", help="zeštíhli soubor: hotové bloky s commit-proofem do archivu")
+    s.add_argument("--dry-run", action="store_true",
+                   help="vypiš rozvahu a NEZAPISUJ (doporučeno napoprvé)")
     s = sub.add_parser("update")
     s.add_argument("--repo", help=f"upstream owner/repo (výchozí {CZ_REPO})")
     s.add_argument("--ref", help="přišpendli konkrétní tag/větev/commit (přeskočí porovnání verzí)")
@@ -1901,7 +2179,7 @@ def main():
      "block": cmd_block, "ask": cmd_ask, "dispute": cmd_dispute, "split": cmd_split,
      "report": cmd_report, "resolve": cmd_resolve, "diary": cmd_diary,
      "lock": cmd_lock, "sync": cmd_sync, "init": cmd_sync, "doctor": cmd_doctor,
-     "stats": cmd_stats, "log": cmd_log, "last": cmd_last,
+     "stats": cmd_stats, "log": cmd_log, "last": cmd_last, "slim": cmd_slim,
      "update": cmd_update}[a.cmd](a.file, a)
 
 
