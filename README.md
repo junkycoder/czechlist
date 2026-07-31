@@ -134,7 +134,7 @@ python3 cz next --packet --out kolo.md          # do souboru
 python3 cz next --packet --json                 # pro orchestrátor
 python3 cz next --batch T-337,T-338,T-339       # dávkové kolo, invarianty jednou
 
-# 1f2) INBOX (v0.9.2) — vlastník píše I ZA BĚHU KOLA.
+# 1g) INBOX (v0.9.2) — vlastník píše I ZA BĚHU KOLA.
 #      Nesahá na CHECKLIST.md, nebere next-id, nekouká na zámek. Hlavní session
 #      pak mezi koly vybrané záznamy převede na položky; nic se nemaže.
 python3 cz inbox "klient chce jinou fakturaci"
@@ -143,14 +143,14 @@ python3 cz inbox --list
 python3 cz inbox drain                                  # co je ve frontě
 python3 cz inbox drain --take 1,3 -s "Sekce A"          # převeď vybrané
 
-# 1g) ZEŠTÍHLENÍ (v0.9.0) — hotové bloky s commit-proofem a dlouhý kontext
+# 1h) ZEŠTÍHLENÍ (v0.9.0) — hotové bloky s commit-proofem a dlouhý kontext
 #     otevřených položek do archivu, do živého souboru stub + odkaz.
 #     Před zápisem porovná před/po (sekce, popisné řádky, INV-, DoD, ID, cz stats)
 #     a při JAKÉMKOLI rozdílu nezapíše nic a řekne co by se ztratilo.
 python3 cz slim --dry-run                       # rozvaha, nic nezapíše
 python3 cz slim
 
-# 1f) v cizím repu, kam ses czechlist zkopíroval: aktualizuj NÁSTROJ na novější vydání
+# 1i) v cizím repu, kam ses czechlist zkopíroval: aktualizuj NÁSTROJ na novější vydání
 #     (stáhne cz + runner.py z upstreamu; --check jen zjistí, --ref přišpendlí verzi)
 python3 cz update
 
