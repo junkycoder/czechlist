@@ -1792,11 +1792,14 @@ def _slim_plan(path, text, arch):
     - **hotové** (`[x]`/`[-]`) s proofem, který odkazuje na commit → `archive-done`.
       Commit přežije, takže sbalení nic neztrácí. Bez commit-proofu se NESBALÍ NIKDY:
       sbalená analýza nebo měření je nenávratně pryč (mBlue R63) a totéž drží R-8.
-    - **otevřené** (`[Q]`, `[ ]`, `[!]`, `[D]`, `[?]`) s dlouhým kontextem →
-      `archive-live`, s odkazem `kontext:` zpátky. Tohle drží objem: v mBlue před R259
-      byly hotové položky už jen stuby (149 KB z 567), kdežto 42 `[Q]` a spol. vážily
-      ~378 KB. Zadání to popisuje jako „ostatní krátí na místě" — jenže krátit na místě
-      znamená mazat, a mazat se tady nesmí; proto přesun s odkazem, ne ořez."""
+    - **otevřené** (`[ ]`, `[Q]`, `[!]`, `[D]`, `[?]`, `[>]`) s dlouhým kontextem →
+      `archive-live`, s odkazem `kontext:` zpátky. **Tohle drží objem, a jsou to
+      především prosté `[ ]`** — ne otázky a ne archiv. Změřeno po vrstvách v ostrém
+      nasazení (R259, čtyři commity): hotové položky soubor dokonce ZVĚTŠILY o 25 KB
+      (byly už stuby, přibyly jen odkazy), `[?]`/`[Q]` daly −89 KB, `[!]`/`[D]` −34 KB
+      a **55 živých `[ ]`/`[>]`/`[>↑]` −127 KB**, tedy víc než všechno ostatní dohromady.
+      Zadání to popisuje jako „ostatní krátí na místě" — jenže krátit na místě znamená
+      mazat, a mazat se tady nesmí; proto přesun s odkazem, ne ořez."""
     plan, skipped = [], []
     for (id_, st, s, e, blk) in _slim_items(text):
         lines = blk.rstrip("\n").split("\n")
