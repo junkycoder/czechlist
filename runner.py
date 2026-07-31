@@ -29,7 +29,7 @@ import tempfile
 
 # Verze nástroje czechlist (runner + cz). Jediný zdroj pravdy pro `cz update`,
 # které podle ní pozná, jestli je v upstreamu novější vydání. Drž v souladu s git tagem vX.Y.Z.
-__version__ = "0.9.1"
+__version__ = "0.9.2"
 
 STALE_LOCK_MINUTES = 30
 # Jediný zdroj pravdy pro tvar ID položky: rodič `T-135`, dítě `T-135.1`, vnouče

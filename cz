@@ -721,24 +721,26 @@ def cmd_packet(path, a, sel=None):
     print(out, end="" if out.endswith("\n") else "\n")
 
 
-def cmd_add(path, a):
-    """Přidání položky bezpečné vůči běžícímu kolu. Živý zámek = odmítni (--force
-    přebije); ID se rezervuje „zapiš a ověř" smyčkou — kdo prohraje souběh, čte
-    znovu a bere si další ID, místo aby ho tiše zdvojil (viz take_lock v runneru)."""
+def reserve_item(path, name, section, why=None, dep=None, force=False, quiet=False):
+    """Založ položku a atomicky jí přiděl ID. Vrací nové ID.
+
+    „Zapiš a ověř" smyčka: kdo prohraje souběh, čte znovu a bere si DALŠÍ ID, místo aby
+    ho tiše zdvojil (viz take_lock v runneru). Sdílejí ji `cz add` i `cz inbox drain` —
+    dvě různé rezervace ID by dřív nebo později přidělily totéž číslo dvakrát."""
     last_msg = ""
     for _ in range(3):
         text = R.read(path)
         h = R.lock_holder(text)
-        if h and not R.lock_is_stale(h) and not getattr(a, "force", False):
+        if h and not R.lock_is_stale(h) and not force:
             die(f"kolo právě běží — zámek {h[0]}@{h[1]}"
                 + (f" since: {h[2]}" if h[2] else "")
                 + ". Přidávej mezi koly, nebo vědomě přebij: --force")
         nid, ntext = bump_next_id(text)
-        block = (f"- [ ] `{nid}` {a.name}\n"
-                 f"  - why: {a.why or '—'}\n"
-                 f"  - depends-on: {a.dep or '—'}\n"
+        block = (f"- [ ] `{nid}` {name}\n"
+                 f"  - why: {why or '—'}\n"
+                 f"  - depends-on: {dep or '—'}\n"
                  f"  - proof:")
-        ntext = insert_item(ntext, a.section, block)
+        ntext = insert_item(ntext, section, block)
         errs = write_errors(path, ntext, text)
         if errs:
             print(f"cz: add {nid} ZAMÍTNUT — porušil by konvence:")
@@ -749,12 +751,161 @@ def cmd_add(path, a):
             continue
         R.atomic_write(path, ntext)
         if f"`{nid}`" in R.read(path):    # zapiš a ověř — vidím se po zápisu?
-            for w in R.lint_warnings(ntext, path):
-                print(f"cz: ⚠ {w}")
-            print(f"cz: OK (add {nid})")
-            return
+            if not quiet:
+                for w in R.lint_warnings(ntext, path):
+                    print(f"cz: ⚠ {w}")
+                print(f"cz: OK (add {nid})")
+            return nid
         last_msg = f"zápis {nid} přepsal souběžný zapisovač"
     die(f"add se 3× nepovedl ({last_msg}) — běží kolo? Zkus po jeho konci.")
+
+
+def cmd_add(path, a):
+    """Přidání položky bezpečné vůči běžícímu kolu. Živý zámek = odmítni (--force
+    přebije). Chce-li vlastník psát ZA BĚHU kola, je na to `cz inbox` (R-6)."""
+    reserve_item(path, a.name, a.section, a.why, a.dep, getattr(a, "force", False))
+
+
+# --------- inbox: vlastník píše i za běhu kola (R-6) ---------
+# Vlastník zadává PO PÁR SLOVECH — v referenčním nasazení je to doložené 166 přeškrtnutými
+# zněními a 18× PŘEBITO. Zakazovat drip nemá smysl, je to způsob práce, ne chyba; má se
+# ZLEVNIT. A druhá půlka téhož problému: globální `next-id` byl sdílený zámek mezi
+# vlastníkem a kolem, které běží desítky minut („držel jsem frontu šesti zápisů, než
+# doběhlo kolo").
+#
+# `cz inbox` proto NESAHÁ NA `CHECKLIST.md`: nebere `next-id`, nekouká na `lock:`,
+# jen připíše řádek do INBOX.md. Vlastník tak na sdílený zdroj nikdy nesáhne a není
+# se o co přetahovat. Převod na položky dělá hlavní session mezi koly (`drain`).
+INBOX_DEFAULT = "INBOX.md"
+_INBOX_RE = re.compile(r"^- \[( |x)\] (\S+) · ([^·]+?) · (.*)$")
+
+
+def inbox_path(path):
+    """Cesta k INBOX.md. `## Meta` klíč `inbox:`, jinak sourozenec checklistu.
+
+    Když se checklist nedá přečíst (běží nad ním zápis, nebo prostě není), NEPADÁ —
+    inbox musí fungovat i tehdy. To je celý jeho smysl."""
+    d = os.path.dirname(os.path.abspath(path)) or "."
+    try:
+        name = meta_get(R.read(path), "inbox", INBOX_DEFAULT)
+    except OSError:
+        name = INBOX_DEFAULT
+    return os.path.join(d, name)
+
+
+def _inbox_entries(ipath):
+    """[(pořadí, vyřízeno, čas, autor, text)] — pořadí od 1, jak leží v souboru."""
+    try:
+        with open(ipath, encoding="utf-8") as f:
+            lines = f.read().splitlines()
+    except OSError:
+        return []
+    out, n = [], 0
+    for l in lines:
+        m = _INBOX_RE.match(l.rstrip())
+        if not m:
+            continue
+        n += 1
+        out.append((n, m.group(1) == "x", m.group(2), m.group(3).strip(), m.group(4)))
+    return out
+
+
+def cmd_inbox(path, a):
+    """Levný kanál pro drip. Zápis se nikdy nedotkne CHECKLIST.md."""
+    ipath = inbox_path(path)
+    sub = getattr(a, "inbox_cmd", None)
+
+    # Pravidlo tvaru: první poziční argument je TEXT, ne podpříkaz — jediná výjimka je
+    # doslovné `drain`. Vlastník píše jednou rukou mezi dvěma jinými věcmi; nutit ho psát
+    # `cz inbox add "…"` je přesně ta režie, kterou má tenhle příkaz odstranit.
+    if sub == "drain":
+        if a.text:
+            die(f"`cz inbox drain` nebere text. Chtěl jsi zapsat „{_short(a.text, 40)}\"? "
+                f"Pak `cz inbox \"{_short(a.text, 40)}\"`. Chtěl jsi převádět? "
+                f"Pak `cz inbox drain --take …`.")
+        return _inbox_drain(path, ipath, a)
+    if sub:
+        if a.text:
+            die(f"dva texty najednou (`{_short(sub, 30)}` a `{_short(a.text, 30)}`) — "
+                f"inbox bere jeden zápis; dej ho do uvozovek jako celek")
+        a.text = sub
+
+    if getattr(a, "list", False) or not a.text:
+        entries = _inbox_entries(ipath)
+        todo = [e for e in entries if not e[1]]
+        if not entries:
+            print(f"cz inbox: {os.path.basename(ipath)} je prázdný nebo neexistuje")
+            return
+        print(f"cz inbox — {len(todo)} nevyřízených z {len(entries)} "
+              f"({os.path.basename(ipath)}):")
+        for n, done, ts, who, text in entries:
+            if done and not getattr(a, "all", False):
+                continue
+            print(f"  {n:>3}. [{'x' if done else ' '}] {ts} · {who} · {_short(text, 100)}")
+        if todo:
+            print(f"\n    Převod na položky (mezi koly): "
+                  f"cz inbox drain --take {','.join(str(e[0]) for e in todo[:3])} -s \"<sekce>\"")
+        return
+
+    # ZÁPIS — jediná operace, kterou vlastník dělá za běhu kola.
+    who = a.as_ or os.environ.get("CZ_AUTHOR") or "—"
+    ts = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%MZ")
+    line = f"- [ ] {ts} · {who} · {a.text.strip()}\n"
+    new = not os.path.exists(ipath)
+    with open(ipath, "a", encoding="utf-8") as f:
+        if new:
+            f.write("# Inbox\n\n<!-- Zápisy vlastníka mimo kolo. `cz inbox drain` "
+                    "je mezi koly převede na položky. Nic se odsud nemaže. -->\n\n")
+        f.write(line)
+    print(f"cz: OK (inbox → {os.path.basename(ipath)})"
+          + ("  — soubor založen" if new else ""))
+
+
+def _inbox_drain(path, ipath, a):
+    """Hlavní session: vybrané záznamy → položky. Zbytek nechá, vyřízené NEMAŽE."""
+    entries = _inbox_entries(ipath)
+    todo = [e for e in entries if not e[1]]
+    if not todo:
+        print(f"cz inbox drain: nic nevyřízeného ({len(entries)} záznamů celkem)")
+        return
+    take = getattr(a, "take", None)
+    if not take:
+        print(f"cz inbox drain — {len(todo)} nevyřízených, ZATÍM NIC NEPŘEVEDENO:")
+        for n, _d, ts, who, text in todo:
+            print(f"  {n:>3}. {ts} · {who} · {_short(text, 100)}")
+        print(f"\n    Vyber, co se má převést:  cz inbox drain --take 1,3 -s \"<sekce>\"")
+        print(f"    Všechno:                  cz inbox drain --take all -s \"<sekce>\"")
+        return
+    if not getattr(a, "section", None):
+        die("drain chce cílovou sekci: -s \"<název sekce>\"")
+    want = ({e[0] for e in todo} if take.strip() == "all"
+            else {int(x) for x in re.findall(r"\d+", take)})
+    chosen = [e for e in todo if e[0] in want]
+    if not chosen:
+        die(f"z --take {take} nic nesedí na nevyřízené záznamy "
+            f"({', '.join(str(e[0]) for e in todo)})")
+
+    done_map = {}
+    for n, _d, ts, who, text in chosen:
+        nid = reserve_item(path, text, a.section, why=f"z inboxu, {who}, {ts}",
+                           force=getattr(a, "force", False), quiet=True)
+        done_map[n] = nid
+        print(f"cz: {n}. → {nid}  {_short(text, 70)}")
+
+    # Označ vyřízené. NEMAŽE — inbox je stopa po zadání, ne fronta ke spotřebování.
+    with open(ipath, encoding="utf-8") as f:
+        lines = f.read().splitlines(keepends=True)
+    n = 0
+    for i, l in enumerate(lines):
+        m = _INBOX_RE.match(l.rstrip())
+        if not m:
+            continue
+        n += 1
+        if n in done_map:
+            lines[i] = l.rstrip("\n").replace("- [ ]", "- [x]", 1) + f"  → {done_map[n]}\n"
+    R.atomic_write(ipath, "".join(lines))
+    print(f"cz: OK (drain — {len(done_map)} položek, "
+          f"{len(todo) - len(done_map)} zůstalo v inboxu)")
 
 
 # --------- dlouhá pole → archiv, do živého souboru stub + odkaz (R-2) ---------
@@ -2202,6 +2353,14 @@ def main():
     s.add_argument("--max-chars", type=int, metavar="N",
                    help=f"strop délky zapisovaného řádku (výchozí {R.LOG_LINE_MAX_CHARS}, "
                         f"nebo `max-log-chars` v ## Meta)")
+    s = sub.add_parser("inbox", help="zápis vlastníka mimo kolo (nesahá na CHECKLIST.md)")
+    s.add_argument("inbox_cmd", nargs="?", help="`drain` = převeď vybrané na položky")
+    s.add_argument("text", nargs="?", help="text zápisu (bez něj: výpis)")
+    s.add_argument("--list", action="store_true", help="nevyřízené záznamy")
+    s.add_argument("--all", action="store_true", help="ve výpisu i vyřízené")
+    s.add_argument("--take", metavar="N,N|all", help="drain: které záznamy převést")
+    s.add_argument("-s", "--section", help="drain: cílová sekce v checklistu")
+    s.add_argument("--force", action="store_true", help="drain: přebij živý zámek kola")
     sub.add_parser("last", help="poslední uzavřená položka ([x]/[?]) s proof/verify")
     s = sub.add_parser("slim", help="zeštíhli soubor: hotové bloky s commit-proofem do archivu")
     s.add_argument("--dry-run", action="store_true",
@@ -2213,13 +2372,14 @@ def main():
     s.add_argument("--force", action="store_true", help="přepiš i když nemáš starší verzi")
 
     a = p.parse_args()
-    if a.cmd not in ("sync", "init", "doctor", "update") and not os.path.exists(a.file):
+    if a.cmd not in ("sync", "init", "doctor", "update", "inbox") and not os.path.exists(a.file):
         die(f"soubor {a.file} neexistuje (jsi ve složce projektu? použij -f, nebo `cz sync`)")
     {"check": cmd_check, "next": cmd_next, "add": cmd_add, "done": cmd_done,
      "block": cmd_block, "ask": cmd_ask, "dispute": cmd_dispute, "split": cmd_split,
      "report": cmd_report, "resolve": cmd_resolve, "diary": cmd_diary,
      "lock": cmd_lock, "sync": cmd_sync, "init": cmd_sync, "doctor": cmd_doctor,
      "stats": cmd_stats, "log": cmd_log, "last": cmd_last, "slim": cmd_slim,
+     "inbox": cmd_inbox,
      "update": cmd_update}[a.cmd](a.file, a)
 
 
