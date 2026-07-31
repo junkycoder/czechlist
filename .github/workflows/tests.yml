@@ -1,0 +1,32 @@
+# Testy nástroje. Běží na každý push i PR — včetně kontraktů referenčního nasazení
+# (`test/czechlist/`), které jsou sem zrcadlené bajtově shodně z mBlue a nesmí se měnit.
+# Když je změna nástroje nutí měnit, je to nález, ne úprava testu.
+name: tests
+
+on:
+  pull_request:
+  push:
+    branches: [ main ]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.x"
+
+      - name: Testy nástroje
+        run: |
+          fail=0
+          for f in tests/test_*.py; do
+            echo "── $f"
+            python3 "$f" || fail=1
+          done
+          exit $fail
+
+      - name: Kopie nástroje v pluginu jsou v sync s kořenem
+        run: |
+          diff runner.py plugin/living-checklist-loop/skills/lcl/references/runner.py
+          diff cz        plugin/living-checklist-loop/skills/lcl/references/cz

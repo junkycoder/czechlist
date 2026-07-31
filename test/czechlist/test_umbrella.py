@@ -4,7 +4,7 @@
 Není to Rails test (minitest globuje `test/**/*_test.rb`, `.py` si nevšimne).
 Pouští se ručně:
 
-    python3 tests/test_umbrella.py
+    python3 test/czechlist/test_umbrella.py
 
 Testuje `runner.py` + `cz` z kořene repa. Pracuje výhradně nad dočasnými
 soubory ve vlastním tempdiru — na `CHECKLIST.md` ani `czechlist/` nesahá.
@@ -16,7 +16,7 @@ import sys
 import tempfile
 import unittest
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 
 def _load(name, path):
@@ -284,8 +284,6 @@ class TestErrorCodes(unittest.TestCase):
             self.assertEqual(R.lint(R.read(p), p), [])
 
 
-@unittest.skipUnless(os.path.exists(os.path.join(ROOT, "CHECKLIST.md")),
-                     "repo nástroje vlastní CHECKLIST.md nemá (test žije pro nasazené projekty)")
 class TestRealProject(unittest.TestCase):
     """Nad skutečným repem — jen čte."""
 

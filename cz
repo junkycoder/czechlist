@@ -233,13 +233,27 @@ def cmd_check(path, a):
 
 
 def cmd_next(path, a):
+    """Položka, na které se má pracovat. U deštníku `[>↑]` rozbalí subchecklist a vrátí
+    první splnitelné DÍTĚ i s cestou k souboru (T-322) — `next` slibuje položku k práci,
+    ne ukazatel na jiný soubor. Nerozlišitelný deštník (chybí cíl / víc souborů / cyklus)
+    se přeskočí s hláškou, nikdy nespadne."""
     text = R.read(path)
-    nid = R.next_actionable(text)
+    nid, nfile, notes = R.next_actionable_deep(text, path)
+    for note in notes:
+        print(f"cz: pozor — {note}")
     if not nid:
         print("cz: žádný splnitelný [ ] úkol (deadlock/hotovo). Mrkni na ## Nahlášené.")
         return
-    s, e = item_block_span(text, nid)
-    print(text[s:e].rstrip())
+    if nfile and os.path.abspath(nfile) != os.path.abspath(path):
+        rel = os.path.relpath(os.path.abspath(nfile), os.path.dirname(os.path.abspath(path)))
+        print(f"cz: {nid} je dítě deštníku a leží v {rel} — kolo se odehraje TAM "
+              f"(LCL krok 3). Práce s ním: cz -f {rel} …")
+        text = R.read(nfile)
+    span = item_block_span(text, nid)
+    if not span:                                              # pragma: no cover
+        print(f"cz: {nid} je na řadě, ale jeho blok se v souboru nenašel — mrkni ručně.")
+        return
+    print(text[span[0]:span[1]].rstrip())
 
 
 def cmd_add(path, a):
@@ -968,6 +982,11 @@ def gather_stats(path):
                       "text": f"drift: {n_since} commitů od posledního lcl kola — mrkni na cz sync"})
 
     front = R.actionable_frontier(text)
+    # `next` je KONKRÉTNÍ položka k práci (deštník rozbalený na dítě, T-322), kdežto
+    # `frontier` počítá pracovní proudy — deštník v něm je jeden, protože jeho děti
+    # serializuje pravidlo „jedno kolo = jedno dítě". Obojí musí vycházet z týchž
+    # funkcí runneru, ať `cz next` a `cz stats` nehlásí dvě různé věci.
+    next_id, next_file, next_notes = R.next_actionable_deep(text, path)
     return {
         "project": _project_name(root, None),
         "round": R.get_round(text), "phase": R.project_phase(text),
@@ -981,7 +1000,12 @@ def gather_stats(path):
                      for nm, c, n in _section_stats(text)],
         "subchecklists": [{"id": sid, "file": rel, "counts": _count_states(bs),
                            "total": len(bs)} for sid, rel, bs in sub_blocks],
-        "frontier": front, "next": R.next_actionable(text),
+        "frontier": front, "next": next_id,
+        "next_file": (os.path.relpath(os.path.abspath(next_file),
+                                      os.path.dirname(os.path.abspath(path)))
+                      if next_file and os.path.abspath(next_file) != os.path.abspath(path)
+                      else None),
+        "next_notes": next_notes,
         "parallel_marked": sorted(i for i in front if i in R.marked_parallel(text)),
         "lock": ({"target": h[0], "agent": h[1], "since": h[2],
                   "stale": R.lock_is_stale(h)} if h else None),
@@ -1022,9 +1046,14 @@ def cmd_stats(path, a):
         if d["parallel_marked"]:
             line += f", z toho parallel-with: {len(d['parallel_marked'])}"
         print(line)
-        print(f"            další na řadě: {d['next']}")
+        nxt = f"            další na řadě: {d['next'] or '—'}"
+        if d.get("next_file"):
+            nxt += f"  (dítě deštníku v {d['next_file']})"
+        print(nxt)
+        for note in d.get("next_notes", []):
+            print(f"            ⚠ {note}")
     else:
-        print("  fronta:   žádný splnitelný [ ] úkol — hotovo, nebo vše čeká na člověka")
+        print("  fronta:   žádná položka na řadě — hotovo, nebo vše čeká na člověka")
     if d["lock"]:
         lk = d["lock"]
         print(f"  zámek:    {lk['target']}@{lk['agent']}"
@@ -1052,14 +1081,19 @@ def _log_section_lines(text):
 
 def cmd_log(path, a):
     """--tail N: posledních N řádků Logu (in-file ## Log, jinak sidecar .log).
-    S textem: append řádku na konec ## Log — strukturní operace místo ručního
-    editu, žádné kotvení na dvojznačný řetězec „## Log" v próze."""
+    S textem: append řádku na konec ## Log (bez sekce do sidecar .log) —
+    strukturní operace místo ručního editu, žádné kotvení na dvojznačný
+    řetězec „## Log" v próze."""
     text = R.read(path)
     if a.line:
-        if not re.search(r"(?m)^##\s+Log\s*$", text):
-            die(f"## Log v souboru není — log tohoto projektu píše runner do sidecar "
-                f"{os.path.basename(R.log_path_for(path))}")
         line = a.line if a.line.lstrip().startswith("-") else f"- {a.line}"
+        if not re.search(r"(?m)^##\s+Log\s*$", text):
+            # Projekt se sidecar logem (## Log migrován ven) — append tamtéž,
+            # kam píše runner (R.append_log), stejným formátem „- …" řádku.
+            with open(R.log_path_for(path), "a", encoding="utf-8") as f:
+                f.write(line + "\n")
+            print(f"cz: OK (log append → {os.path.basename(R.log_path_for(path))})")
+            return
         commit(path, append_to_section(text, "Log", line), "log append")
         return
     n = a.tail or 10

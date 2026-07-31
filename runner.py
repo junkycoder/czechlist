@@ -53,6 +53,15 @@ STATE_RE = re.compile(rf"^\s*- \[({STATE_ALT})\]\s", re.M)
 # stavy, které NEJSOU hotové a drží smyčku otevřenou ([>]/[>↑] = umbrella čeká na děti):
 OPEN_STATES = {" ", "~", "!", "Q", "D", ">", UMBRELLA_LINKED}
 
+# stavy, které VSTUPUJÍ DO POŘADÍ PRÁCE (T-322). `[>↑]` tu MUSÍ být: pořadí položek
+# v souboru je zdroj pravdy o prioritách a krok 3 promptu říká, že u prvního `[>↑]` se
+# otevře `czechlist/<ID>*.md` a vezme se první `[ ]` v něm. Když se filtrovalo jen na
+# `" "`, deštník do pořadí nevstupoval a `next` ukázal na položku ZA ním — R252 tak vzala
+# P3 úklid, přestože deštník nad ním měl čtyři nehotové děti.
+# `[>]` (inline rozpad) tu NENÍ a nemá být: jeho děti leží v témže souboru jako `[ ]`,
+# takže do pořadí vstupují samy a rodič by je zdvojil.
+WORKABLE_STATES = {" ", UMBRELLA_LINKED}
+
 # --- linked umbrella: rozlišení cesty (SPEC § 3 + Addendum A.2) ------------- #
 UMBRELLA_DIR = "czechlist"           # sourozenec kořenového CHECKLIST.md (§ 3.4)
 UMBRELLA_SEP = "-"                   # oddělovač slugu v názvu souboru (Addendum A.2)
@@ -306,21 +315,89 @@ def done_ids(text: str) -> set[str]:
 
 
 def next_actionable(text: str) -> str | None:
-    """První [ ] úkol se VŠEMI závislostmi ve stavu [x]. Jinak None."""
+    """První položka v pořadí souboru, která je na řadě (`[ ]` nebo `[>↑]`) a má VŠECHNY
+    závislosti ve stavu [x]. Jinak None.
+
+    Deštník se vrací jako ON SÁM — tahle funkce je čistě textová (nesahá na disk, § 5.5
+    líné načítání). Rozbalení na konkrétní dítě dělá `next_actionable_deep`, která zná
+    cestu k souboru. Kdo chce „položku, na které se pracuje", má volat ji (T-322).
+    """
     done = done_ids(text)
     for (s, i, deps) in parse_items(text):
-        if s == " " and all(d in done for d in deps):
+        if s in WORKABLE_STATES and all(d in done for d in deps):
             return i
     return None
 
 
 def actionable_frontier(text: str) -> list[str]:
-    """VŠECHNY [ ] se splněnými depends-on (ne jen první jako next_actionable).
-    Šířka fronty = kolik úkolů by teoreticky šlo posouvat souběžně. Runner sám
-    z toho nic nespouští — je to podklad pro Paralelizéra (viz níže)."""
+    """VŠECHNY položky na řadě (`[ ]` i `[>↑]`) se splněnými depends-on — ne jen první
+    jako next_actionable. Šířka fronty = kolik úkolů by teoreticky šlo posouvat souběžně.
+    Runner sám z toho nic nespouští — je to podklad pro Paralelizéra (viz níže).
+
+    **Deštník se počítá JAKO JEDEN úkol**, ne jako jeho děti (T-322): pravidlo „jedno kolo =
+    jedno dítě" jeho děti serializuje, takže jsou to jeden pracovní proud, ne N souběžných.
+    Díky tomu taky nemusí sahat na disk a zůstává čistě textová.
+    """
     done = done_ids(text)
     return [i for (s, i, deps) in parse_items(text)
-            if s == " " and all(d in done for d in deps)]
+            if s in WORKABLE_STATES and all(d in done for d in deps)]
+
+
+def next_actionable_deep(text: str, path: str | None = None,
+                         _seen: frozenset | None = None,
+                         _depth: int = 0) -> tuple[str | None, str | None, list[str]]:
+    """Konkrétní položka, na které se má pracovat — `(id, soubor, hlášky)`. (T-322)
+
+    Když je první položka v pořadí `[>↑]`, otevře `czechlist/<ID>*.md` a vezme první
+    položku na řadě V NĚM (rekurzivně, protože dítě smí být samo deštníkem, § 3.5).
+    Vrací i CESTU, ať kolo neluští, kde ta položka leží.
+
+    NIKDY nespadne na tom, co `cz check` hlásí jako nálezy u deštníků: chybějící cíl
+    (`W-UMBRELLA-MISSING`), víc souborů na jedno id (`E-UMBRELLA-AMBIGUOUS`), kruhový
+    odkaz (`E-UMBRELLA-CYCLE`) ani prázdný subchecklist deštník jen **přeskočí** a důvod
+    přidá do hlášek. Bez `path` (jen text) se deštník vrátí jako on sám — rozbalit ho
+    není z čeho.
+    """
+    seen = _seen or frozenset()
+    notes: list[str] = []
+    done = done_ids(text)
+    root = umbrella_root(path) if path else None
+    for (s, i, deps) in parse_items(text):
+        if s not in WORKABLE_STATES or not all(d in done for d in deps):
+            continue
+        if s == " ":
+            return i, path, notes
+        # [>↑] — zkus rozbalit na dítě; když to nejde, deštník přeskoč s hláškou
+        if root is None:
+            return i, path, notes
+        if _depth >= UMBRELLA_MAX_DEPTH:
+            notes.append(f"{i}: strop zanoření deštníků ({UMBRELLA_MAX_DEPTH}) — přeskakuji")
+            continue
+        cands = umbrella_candidates(i, root)
+        if not cands:
+            notes.append(f"{i}: subchecklist czechlist/{i}*.md ještě neexistuje "
+                         "(W-UMBRELLA-MISSING) — přeskakuji")
+            continue
+        if len(cands) > 1:
+            notes.append(f"{i}: na id vychází víc souborů ({', '.join(cands)}) "
+                         "(E-UMBRELLA-AMBIGUOUS) — přeskakuji")
+            continue
+        target = os.path.join(root, UMBRELLA_DIR, cands[0])
+        if os.path.realpath(target) in seen:
+            notes.append(f"{i}: kruhový odkaz na {cands[0]} (E-UMBRELLA-CYCLE) — přeskakuji")
+            continue
+        try:
+            sub_text = read(target)
+        except OSError as e:                                   # pragma: no cover
+            notes.append(f"{i}: {cands[0]} se nedá přečíst ({e}) — přeskakuji")
+            continue
+        cid, cfile, cnotes = next_actionable_deep(
+            sub_text, target, seen | {os.path.realpath(target)}, _depth + 1)
+        notes += cnotes
+        if cid:
+            return cid, cfile, notes
+        notes.append(f"{i}: v {cands[0]} není žádná splnitelná položka — přeskakuji")
+    return None, None, notes
 
 
 def state_signature(text: str) -> frozenset:
