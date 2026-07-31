@@ -236,14 +236,25 @@ def max_kb_of(text):
     return meta_int(text, "max-kb", None) if raw is not None else None
 
 
+def write_errors(path, text, before=None):
+    """Smí tenhle zápis proběhnout? JEDINÉ místo, kde se to rozhoduje.
+
+    Musí ho volat KAŽDÝ, kdo píše do živého checklistu — i ten, kdo neprochází
+    `commit()`. `cz add` si kvůli rezervaci ID drží vlastní „zapiš a ověř" smyčku
+    a tenhle test si původně nezavolal, takže jako jediný mutující příkaz uměl
+    nafouknout soubor nad stropem. A je to zrovna ten, který soubor zvětšuje ze
+    své podstaty (`done`/`ask` mění existující blok, `add` přidává nový) a běží
+    v každém kole. Ráčna tak držela proti všemu kromě toho, čím pila reálně roste."""
+    if before is None:
+        try:
+            before = R.read(path)
+        except OSError:
+            return R.lint(text, path)
+    return R.lint(text, path) + R.file_size_errors(text, max_kb_of(before), before)
+
+
 def commit(path, text, changed="změna"):
-    errs = R.lint(text, path)
-    try:
-        before = R.read(path)
-    except OSError:
-        before = None
-    if before is not None:
-        errs += R.file_size_errors(text, max_kb_of(before), before)
+    errs = write_errors(path, text)
     if errs:
         print(f"cz: {changed} ZAMÍTNUTA — porušila by konvence:")
         for e in errs:
@@ -494,6 +505,18 @@ def build_packet(path, ids=None, sel=None):
             seen_sec.add(it["section"])
             sections.append({"name": it["section"],
                              "notes": _section_notes(text, it["section_span"])})
+    # Dítě deštníku dědí Definition of Done a invarianty sekce, ve které leží JEHO
+    # RODIČ v kořenovém checklistu. Subchecklist svoje DoD nenese — a kolo, které
+    # pracuje na dítěti, se přitom přejímá proti té sekci. Bez tohohle by dostalo
+    # položku bez kritéria hotovo.
+    if os.path.abspath(target_path) != os.path.abspath(path):
+        parent = work_ids[0].split(".")[0]
+        pspan = item_block_span(root_text, parent)
+        psec = _section_at(root_text, pspan[0]) if pspan else None
+        pnotes = _section_notes(root_text, (psec[0], psec[1])) if psec else []
+        if pnotes:
+            sections.append({"name": f"{psec[2]} — sekce rodiče `{parent}` "
+                                     f"v kořenovém checklistu", "notes": pnotes})
 
     log_lines = [l for l in R.read_log(target_path).splitlines() if l.strip().startswith("- ")]
     if not log_lines:
@@ -716,7 +739,7 @@ def cmd_add(path, a):
                  f"  - depends-on: {a.dep or '—'}\n"
                  f"  - proof:")
         ntext = insert_item(ntext, a.section, block)
-        errs = R.lint(ntext, path)
+        errs = write_errors(path, ntext, text)
         if errs:
             print(f"cz: add {nid} ZAMÍTNUT — porušil by konvence:")
             [print(f"   - {e}") for e in errs]
@@ -1722,9 +1745,18 @@ def _field_text(block, field):
         if line.strip():
             parts.append(line.strip().lstrip("-").strip())
     return " · ".join(p for p in parts if p)
-# Pole, která v živém souboru zůstávají VŽDY — bez nich by položka přestala být
-# položkou a `cz next` by ji nedokázal zařadit do pořadí práce.
-SLIM_KEEP = ("depends-on", "prio", "artifact", "owner", "since", "parent", "split-into")
+# Pole, která v živém souboru zůstávají VŽDY. Doslovné znění pravidla z referenčního
+# nasazení (R259, platí dodnes): položka = hlavička + depends-on/prio/parallel-with
+# + povinné pole stavu + `notes-agent` + definice invariantu, když ji položka nese
+# + odkaz do archivu. Všechno ostatní (why · ZADÁNÍ · notes · měření · rozbory
+# · přeškrtnutá znění) žije verbatim v archivu.
+#
+# `notes-agent` je z nich nejdůležitější a NESTĚHUJE SE NIKDY: jsou to pasti pro
+# dalšího agenta a čtou se na místě. Zároveň je to nosné pro R-1 — kdyby odešly do
+# archivu, kolový balíček je nemá odkud vzít, protože bere položku verbatim z živého
+# souboru. V referenčním nasazení jich během zeštíhlení naopak přibylo (10 → 22).
+SLIM_KEEP = ("depends-on", "prio", "parallel-with", "notes-agent", "artifact",
+             "owner", "since", "parent", "split-into")
 
 
 SLIM_MIN_GAIN = 200
@@ -1777,7 +1809,12 @@ def _slim_plan(path, text, arch):
             skipped.append((id_, "hotová, ale proof neodkazuje na commit — "
                                  "sbalením by se důkaz ztratil"))
             continue
-        kept = [l for l in lines[1:] if re.match(rf"^[ \t]*- (?:{'|'.join(SLIM_KEEP)}):", l)]
+        # Řádek, který invariant DEFINUJE (`INV-25: …` / `INV-25 — …`), zůstává taky.
+        # Pouhá zmínka (`verify: … podle INV-22`) se stěhuje s tělem — ta je odkaz,
+        # ne definice, a v archivu se najde.
+        kept = [l for l in lines[1:]
+                if re.match(rf"^[ \t]*- (?:{'|'.join(SLIM_KEEP)}):", l)
+                or re.search(r"`?INV-\d+`?\s*[:—–-]\s*\S", l)]
         it = {"id": id_, "state": st, "done": done, "start": s, "end": e,
               "head": lines[0], "kept": kept, "body": blk.rstrip()}
         it["stub"] = _slim_stub(it, arch)

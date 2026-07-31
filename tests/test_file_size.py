@@ -279,5 +279,42 @@ class TestLongFieldGoesToArchive(unittest.TestCase):
             self.assertIn("    druhý", s.read())
 
 
+class TestAddHonoursTheGuard(unittest.TestCase):
+    """REGRESE (nález mBlue, 31. 7.): `cz add` si kvůli rezervaci ID drží vlastní
+    „zapiš a ověř" smyčku a neprocházel `commit()`, takže jako JEDINÝ mutující příkaz
+    uměl nafouknout soubor nad stropem. Je to zrovna ten, který soubor zvětšuje ze své
+    podstaty a běží v každém kole (krok 6 round promptu) — ráčna tedy držela proti
+    všemu kromě mechanismu, kterým pila reálně roste. Osm `cz add` po sobě prošlo,
+    šest z nich nad stropem."""
+
+    def test_add_over_cap_is_refused(self):
+        with Sandbox(padded(30, "- max-kb: 10\n")) as s:
+            before = s.size()
+            r = s.cz("add", "nová položka", "-s", "Fronta")
+            self.assertNotEqual(r.returncode, 0, "add nad stropem musí být odmítnut")
+            self.assertIn("E-FILE-SIZE", r.stdout + r.stderr)
+            self.assertEqual(s.size(), before, "po odmítnutí se soubor nesmí změnit")
+
+    def test_add_under_cap_still_works(self):
+        with Sandbox(padded(5, "- max-kb: 60\n")) as s:
+            r = s.cz("add", "nová položka", "-s", "Fronta")
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertIn("T-900", s.read())
+
+    def test_repeated_adds_cannot_creep_over_the_cap(self):
+        """Osm zápisů po sobě, každý +260 B — přesně scénář z nálezu."""
+        with Sandbox(padded(9, "- max-kb: 10\n")) as s:
+            oks = 0
+            for i in range(8):
+                if s.cz("add", f"položka {i}", "-s", "Fronta").returncode == 0:
+                    oks += 1
+            self.assertLessEqual(len(s.read().encode()), 10 * 1024 + 1024,
+                                 f"po {oks} přijatých add soubor přerostl strop")
+
+    def test_no_cap_means_add_works_as_before(self):
+        with Sandbox(padded(300)) as s:
+            self.assertEqual(s.cz("add", "x", "-s", "Fronta").returncode, 0)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

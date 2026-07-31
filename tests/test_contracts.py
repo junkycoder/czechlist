@@ -44,16 +44,24 @@ def _load(name, path):
 def load_tests(loader, standard_tests, pattern):    # noqa: ARG001 (unittest protokol)
     has_live_checklist = os.path.exists(os.path.join(ROOT, "CHECKLIST.md"))
     suite = unittest.TestSuite()
+    skipped = []
     for fn in sorted(os.listdir(CONTRACT_DIR)):
         if not fn.startswith("test_") or not fn.endswith(".py"):
             continue
         mod = _load(f"contract_{fn[:-3]}", os.path.join(CONTRACT_DIR, fn))
         for case in loader.loadTestsFromModule(mod):
             for test in case:
-                cls = type(test).__name__
-                if cls in ENV_BOUND and not has_live_checklist:
+                if type(test).__name__ in ENV_BOUND and not has_live_checklist:
+                    skipped.append(test.id().split(".", 1)[-1])
                     continue
                 suite.addTest(test)
+    # Vynechaný test se MUSÍ ozvat. Tři testy, které tiše nic netestují, jsou přesně
+    # ten druh zelené, kvůli které kontrakty existují.
+    if skipped:
+        print(f"POZOR: {len(skipped)} kontraktů vynecháno — {os.path.join(ROOT, 'CHECKLIST.md')} "
+              f"neexistuje, takže nemají co číst (v nasazeném projektu běží):")
+        for s in skipped:
+            print(f"   - {s}")
     return suite
 
 

@@ -47,6 +47,8 @@ BODY = f"""## Sekce A
 
 - [Q] `T-003` otevřená otázka
   - depends-on: —
+  - notes-agent: PAST: tohle si přečti na místě, do archivu to nesmí
+  - parallel-with: any
   - questions:
     - první otázka
     - druhá otázka
@@ -287,6 +289,49 @@ class TestArchiveIsAppendOnly(unittest.TestCase):
         with Sandbox() as s:
             s.slim()
             self.assertIn("není co přesouvat", s.slim().stdout)
+
+
+class TestNotesAgentNeverMoves(unittest.TestCase):
+    """REGRESE (nález mBlue, 31. 7.). Doslovné pravidlo referenčního nasazení: položka
+    v živém souboru = hlavička + depends-on/prio/parallel-with + povinné pole stavu
+    + `notes-agent` + definice invariantu + odkaz do archivu.
+
+    `notes-agent` jsou pasti pro dalšího agenta a čtou se NA MÍSTĚ — v referenčním
+    nasazení jich během zeštíhlení naopak přibylo (10 → 22). Je to zároveň nosné pro
+    R-1: balíček bere položku verbatim ze živého souboru, takže kdyby `notes-agent`
+    odešly do archivu, kolo je nemá odkud vzít a `cz slim` by tiše rozbil `cz next
+    --packet`."""
+
+    def test_notes_agent_stays_in_the_live_file(self):
+        with Sandbox() as s:
+            s.slim()
+            self.assertIn("PAST: tohle si přečti na místě", s.read(),
+                          "notes-agent se nestěhuje NIKDY")
+
+    def test_parallel_with_stays(self):
+        with Sandbox() as s:
+            s.slim()
+            self.assertIn("parallel-with: any", s.read())
+
+    def test_packet_still_sees_notes_agent_after_slim(self):
+        """Tohle je ten skutečný dopad: slim nesmí rozbít kolový balíček."""
+        with Sandbox() as s:
+            s.slim()
+            out = s.cz("next", "--batch", "T-003").stdout
+            self.assertIn("PAST: tohle si přečti na místě", out)
+
+    def test_invariant_definition_stays(self):
+        t = HEAD + """## S
+> nic
+
+- [x] `T-010` nese definici invariantu
+  - depends-on: —
+  - proof: viz `a1b2c3d4e5f`
+  - `INV-25` — čísla se formátují s nedělitelnou mezerou
+""" + LONG + "\n"
+        with Sandbox(t) as s:
+            s.slim()
+            self.assertIn("INV-25", s.read(), "definice invariantu zůstává v živém souboru")
 
 
 if __name__ == "__main__":
