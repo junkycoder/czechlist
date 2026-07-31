@@ -31,6 +31,19 @@
      zámek jen zúží z kola na položku: R11@<agent> → T-050@<agent>. Po kole `none`. -->
 - domains: [software, hardware]
 <!-- volitelně: - phase: bootstrap|active|mature  (override auto-detekce; řídí kadenci rolí) -->
+- max-kb: 60
+- max-field-lines: 10
+- max-log-chars: 200
+<!-- Stropy, které drží soubor tenký (v0.9.0). Hlídá je NÁSTROJ, ne lidská kázeň —
+     ta v referenčním nasazení selhala třikrát v osmi dnech a každý ořez stál celé kolo.
+     max-kb          soubor nad tímhle `cz check` SHODÍ (E-FILE-SIZE). Zápis, který ho
+                     nad stropem ještě zvětší, cz odmítne; zmenšující projde vždycky,
+                     aby zůstala průchozí cesta ven (`cz slim`). Hodnota je ráčna:
+                     `cz sync --arm-size` ji nastaví, `cz slim` sráží, nahoru jen --force.
+     max-field-lines delší proof/blocker/dispute/questions jde automaticky do archivu
+                     pod kotvu `### <ID>` a do živého souboru stub + odkaz.
+     max-log-chars   strop na řádek `cz log`; detail patří do commit message kola.
+     Cíle archivu: - archive-done: CHECKLIST_DONE.md · - archive-live: CHECKLIST_QUESTIONS.md -->
 
 ## Konvence
 <!-- Kontrakt „jak se tu pracuje". NEOVĚŘUJE se (jako Invarianty), ale agenti ho ctí.

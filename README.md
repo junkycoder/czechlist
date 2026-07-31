@@ -122,6 +122,24 @@ python3 cz stats
 # 1e) audit a log bez čtení mega-souboru: poslední uzavřená položka / posledních N kol
 python3 cz last
 python3 cz log --tail 10
+python3 cz log --since-round 250
+
+# 1f) KOLOVÝ BALÍČEK (v0.9.0) — soběstačný vstup pro jedno kolo.
+#     Kolo pak CHECKLIST.md neotvírá vůbec: dostane položku verbatim, rozřešený
+#     kontext z archivu, depends-on i se stavy, invarianty a DoD své sekce,
+#     poslední 3 řádky logu a blok předchůdce k auditu.
+#     Měřeno na ostrém nasazení: 262 KB → medián 7,5 KB balíčku (35× méně).
+python3 cz next --packet
+python3 cz next --packet --out kolo.md          # do souboru
+python3 cz next --packet --json                 # pro orchestrátor
+python3 cz next --batch T-337,T-338,T-339       # dávkové kolo, invarianty jednou
+
+# 1g) ZEŠTÍHLENÍ (v0.9.0) — hotové bloky s commit-proofem a dlouhý kontext
+#     otevřených položek do archivu, do živého souboru stub + odkaz.
+#     Před zápisem porovná před/po (sekce, popisné řádky, INV-, DoD, ID, cz stats)
+#     a při JAKÉMKOLI rozdílu nezapíše nic a řekne co by se ztratilo.
+python3 cz slim --dry-run                       # rozvaha, nic nezapíše
+python3 cz slim
 
 # 1f) v cizím repu, kam ses czechlist zkopíroval: aktualizuj NÁSTROJ na novější vydání
 #     (stáhne cz + runner.py z upstreamu; --check jen zjistí, --ref přišpendlí verzi)
@@ -137,6 +155,31 @@ python3 runner.py CHECKLIST.md --rounds 20 --agent cmd --cmd "muj-agent" \
 
 Nebo v [Coworku](https://claude.com/claude-code) nainstaluj přiložený
 `living-checklist-loop.plugin` a řekni „spusť checklist loop" / `/lcl`.
+
+### Stropy, které drží soubor tenký (v0.9.0)
+
+Checklist má být **rejstřík, ne archiv**. Do v0.8.0 to hlídala varování, a ta
+nikoho nezastavila: v referenčním nasazení svítilo `W-FILE-SIZE` 56 kol po sobě
+a `cz check` u něj končil exit 0. Od v0.9.0 to hlídá nástroj — nastavuje se
+v `## Meta`:
+
+| klíč | výchozí | co dělá |
+|---|---|---|
+| `max-kb` | 60 | `cz check` nad stropem **padá** (`E-FILE-SIZE`). Zápis, který soubor nad stropem ještě **zvětší**, se odmítne; **zmenšující projde vždycky**, aby zůstala průchozí cesta ven. |
+| `max-field-lines` | 10 | delší `proof`/`blocker`/`dispute`/`questions` jde automaticky do archivu pod kotvu `### <ID>`, do živého souboru stub + odkaz |
+| `max-log-chars` | 200 | strop na řádek `cz log`; delší se **odmítne** — detail patří do commit message kola, kde ho git indexuje |
+| `archive-done` | `CHECKLIST_DONE.md` | kam se sbalují hotové položky |
+| `archive-live` | `CHECKLIST_QUESTIONS.md` | kam jde dlouhý kontext otevřených položek |
+
+**Existující projekt nic neshodí.** Dokud `max-kb` v `## Meta` není, `E-FILE-SIZE`
+se nehlásí — jen varování s příkazem, který to spraví:
+
+```bash
+python3 cz sync --arm-size    # nastaví max-kb na dnešek (nebo 60 KB, co je víc)
+```
+
+Je to **ráčna**: nahoru se hodnota sama nikdy nepohne (jen `--force`) a každý
+úspěšný `cz slim` ji srazí níž.
 
 ## Ukázky
 

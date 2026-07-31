@@ -29,7 +29,7 @@ import tempfile
 
 # Verze nástroje czechlist (runner + cz). Jediný zdroj pravdy pro `cz update`,
 # které podle ní pozná, jestli je v upstreamu novější vydání. Drž v souladu s git tagem vX.Y.Z.
-__version__ = "0.8.0"
+__version__ = "0.9.0"
 
 STALE_LOCK_MINUTES = 30
 # Jediný zdroj pravdy pro tvar ID položky: rodič `T-135`, dítě `T-135.1`, vnouče
@@ -52,6 +52,15 @@ STATE_ALT = r">↑|[ x~?!QD>\-]"
 STATE_RE = re.compile(rf"^\s*- \[({STATE_ALT})\]\s", re.M)
 # stavy, které NEJSOU hotové a drží smyčku otevřenou ([>]/[>↑] = umbrella čeká na děti):
 OPEN_STATES = {" ", "~", "!", "Q", "D", ">", UMBRELLA_LINKED}
+
+# stavy, které VSTUPUJÍ DO POŘADÍ PRÁCE (T-322). `[>↑]` tu MUSÍ být: pořadí položek
+# v souboru je zdroj pravdy o prioritách a krok 3 promptu říká, že u prvního `[>↑]` se
+# otevře `czechlist/<ID>*.md` a vezme se první `[ ]` v něm. Když se filtrovalo jen na
+# `" "`, deštník do pořadí nevstupoval a `next` ukázal na položku ZA ním — R252 tak vzala
+# P3 úklid, přestože deštník nad ním měl čtyři nehotové děti.
+# `[>]` (inline rozpad) tu NENÍ a nemá být: jeho děti leží v témže souboru jako `[ ]`,
+# takže do pořadí vstupují samy a rodič by je zdvojil.
+WORKABLE_STATES = {" ", UMBRELLA_LINKED}
 
 # --- linked umbrella: rozlišení cesty (SPEC § 3 + Addendum A.2) ------------- #
 UMBRELLA_DIR = "czechlist"           # sourozenec kořenového CHECKLIST.md (§ 3.4)
@@ -306,21 +315,89 @@ def done_ids(text: str) -> set[str]:
 
 
 def next_actionable(text: str) -> str | None:
-    """První [ ] úkol se VŠEMI závislostmi ve stavu [x]. Jinak None."""
+    """První položka v pořadí souboru, která je na řadě (`[ ]` nebo `[>↑]`) a má VŠECHNY
+    závislosti ve stavu [x]. Jinak None.
+
+    Deštník se vrací jako ON SÁM — tahle funkce je čistě textová (nesahá na disk, § 5.5
+    líné načítání). Rozbalení na konkrétní dítě dělá `next_actionable_deep`, která zná
+    cestu k souboru. Kdo chce „položku, na které se pracuje", má volat ji (T-322).
+    """
     done = done_ids(text)
     for (s, i, deps) in parse_items(text):
-        if s == " " and all(d in done for d in deps):
+        if s in WORKABLE_STATES and all(d in done for d in deps):
             return i
     return None
 
 
 def actionable_frontier(text: str) -> list[str]:
-    """VŠECHNY [ ] se splněnými depends-on (ne jen první jako next_actionable).
-    Šířka fronty = kolik úkolů by teoreticky šlo posouvat souběžně. Runner sám
-    z toho nic nespouští — je to podklad pro Paralelizéra (viz níže)."""
+    """VŠECHNY položky na řadě (`[ ]` i `[>↑]`) se splněnými depends-on — ne jen první
+    jako next_actionable. Šířka fronty = kolik úkolů by teoreticky šlo posouvat souběžně.
+    Runner sám z toho nic nespouští — je to podklad pro Paralelizéra (viz níže).
+
+    **Deštník se počítá JAKO JEDEN úkol**, ne jako jeho děti (T-322): pravidlo „jedno kolo =
+    jedno dítě" jeho děti serializuje, takže jsou to jeden pracovní proud, ne N souběžných.
+    Díky tomu taky nemusí sahat na disk a zůstává čistě textová.
+    """
     done = done_ids(text)
     return [i for (s, i, deps) in parse_items(text)
-            if s == " " and all(d in done for d in deps)]
+            if s in WORKABLE_STATES and all(d in done for d in deps)]
+
+
+def next_actionable_deep(text: str, path: str | None = None,
+                         _seen: frozenset | None = None,
+                         _depth: int = 0) -> tuple[str | None, str | None, list[str]]:
+    """Konkrétní položka, na které se má pracovat — `(id, soubor, hlášky)`. (T-322)
+
+    Když je první položka v pořadí `[>↑]`, otevře `czechlist/<ID>*.md` a vezme první
+    položku na řadě V NĚM (rekurzivně, protože dítě smí být samo deštníkem, § 3.5).
+    Vrací i CESTU, ať kolo neluští, kde ta položka leží.
+
+    NIKDY nespadne na tom, co `cz check` hlásí jako nálezy u deštníků: chybějící cíl
+    (`W-UMBRELLA-MISSING`), víc souborů na jedno id (`E-UMBRELLA-AMBIGUOUS`), kruhový
+    odkaz (`E-UMBRELLA-CYCLE`) ani prázdný subchecklist deštník jen **přeskočí** a důvod
+    přidá do hlášek. Bez `path` (jen text) se deštník vrátí jako on sám — rozbalit ho
+    není z čeho.
+    """
+    seen = _seen or frozenset()
+    notes: list[str] = []
+    done = done_ids(text)
+    root = umbrella_root(path) if path else None
+    for (s, i, deps) in parse_items(text):
+        if s not in WORKABLE_STATES or not all(d in done for d in deps):
+            continue
+        if s == " ":
+            return i, path, notes
+        # [>↑] — zkus rozbalit na dítě; když to nejde, deštník přeskoč s hláškou
+        if root is None:
+            return i, path, notes
+        if _depth >= UMBRELLA_MAX_DEPTH:
+            notes.append(f"{i}: strop zanoření deštníků ({UMBRELLA_MAX_DEPTH}) — přeskakuji")
+            continue
+        cands = umbrella_candidates(i, root)
+        if not cands:
+            notes.append(f"{i}: subchecklist czechlist/{i}*.md ještě neexistuje "
+                         "(W-UMBRELLA-MISSING) — přeskakuji")
+            continue
+        if len(cands) > 1:
+            notes.append(f"{i}: na id vychází víc souborů ({', '.join(cands)}) "
+                         "(E-UMBRELLA-AMBIGUOUS) — přeskakuji")
+            continue
+        target = os.path.join(root, UMBRELLA_DIR, cands[0])
+        if os.path.realpath(target) in seen:
+            notes.append(f"{i}: kruhový odkaz na {cands[0]} (E-UMBRELLA-CYCLE) — přeskakuji")
+            continue
+        try:
+            sub_text = read(target)
+        except OSError as e:                                   # pragma: no cover
+            notes.append(f"{i}: {cands[0]} se nedá přečíst ({e}) — přeskakuji")
+            continue
+        cid, cfile, cnotes = next_actionable_deep(
+            sub_text, target, seen | {os.path.realpath(target)}, _depth + 1)
+        notes += cnotes
+        if cid:
+            return cid, cfile, notes
+        notes.append(f"{i}: v {cands[0]} není žádná splnitelná položka — přeskakuji")
+    return None, None, notes
 
 
 def state_signature(text: str) -> frozenset:
@@ -666,6 +743,52 @@ def lint(text: str, path: str | None = None) -> list[str]:
 
 FILE_WARN_BYTES = 256 * 1024      # nad tímhle soubor nejde načíst nástroji s limitem
 LOG_LINE_WARN_BYTES = 1024        # „terse" = 1 KRÁTKÝ řádek/kolo
+
+# Tvrdý strop na JEDEN řádek logu (R-4). Měřeno v mBlue 31. 7. 2026: 390 řádků / 340 KB,
+# medián 380 znaků, nejdelší 9 628 — při pravidle „jeden řádek na kolo". Ani jeden z nich
+# nenapsal runner (`append_log` má strukturovaný krátký tvar); všechny píše `cz log` nebo
+# ruka. Čte to prakticky jen audit dalšího kola, kterému stačí poslední tři řádky — a
+# právě ty tři jsou dnes 6,9 KB, tedy víc než půlka celého kolového balíčku (R-1).
+# Detail patří do commit message kola: tam už stejně je a git ho indexuje.
+LOG_LINE_MAX_CHARS = 200
+
+
+FILE_MAX_KB_DEFAULT = 60          # nové projekty ze šablony; existující si nastaví ráčnu
+
+
+def file_size_errors(text: str, max_kb: int | None,
+                     before: str | None = None) -> list[str]:
+    """E-FILE-SIZE (R-2). `max_kb=None` → strop není nastavený, nic se nehlásí.
+
+    Dvojí režim, a ten rozdíl je celá pointa:
+
+    - **statická kontrola** (`before=None`, tj. `cz check`) — soubor nad stropem je CHYBA
+      a check končí nenulově. Přesně to zadání chce: `W-FILE-SIZE` svítilo v mBlue
+      56 kol po sobě a `cz check` u něj končil exit 0, takže nikoho nezastavilo.
+
+    - **kontrola ZÁPISU** (`before` = dnešní podoba souboru) — hlídá se PŘÍRŮSTEK, ne
+      absolutní velikost. Zápis, který soubor nad stropem ještě zvětší, se odmítne;
+      zápis, který ho zmenší nebo nechá stejný, projde VŽDYCKY.
+
+    Kdyby se i u zápisu hlídala absolutní velikost, nástroj by si zabetonoval vlastní
+    únikovou cestu: mBlue má dnes 261 KB, takže by přestalo fungovat `cz done`, `cz ask`,
+    `cz add` — a hlavně `cz slim`, tedy jediný příkaz, který tu velikost umí srazit.
+    Takhle se pila zastaví hned (soubor nad stropem už nesmí růst) a cesta ven zůstane
+    průchozí."""
+    if not max_kb:
+        return []
+    n = len(text.encode("utf-8"))
+    if n <= max_kb * 1024:
+        return []
+    if before is not None and n <= len(before.encode("utf-8")):
+        return []
+    over = f"soubor má {n // 1024} KB (> {max_kb} KB, `max-kb` v ## Meta)"
+    if before is None:
+        return [f"E-FILE-SIZE: {over} — čtecí nástroje ho nenačtou celý; "
+                f"zeštíhli ho (`cz slim`), nebo velké úkoly rozpadni do [>↑]"]
+    return [f"E-FILE-SIZE: {over} a tenhle zápis by ho ještě zvětšil "
+            f"(+{n - len(before.encode('utf-8'))} B) — zmenšující zápis projde vždycky, "
+            f"rostoucí až po `cz slim`"]
 
 
 def _hygiene_warnings(text: str) -> list[str]:

@@ -23,6 +23,22 @@ proof**) · `[?]` hotovo, čeká na ověření člověkem (má verify) · `[!]` 
 1. **Načti a respektuj.** Přečti Meta, popisy sekcí, **Invarianty** a položky.
    Invarianty ber jako axiomy — NEOVĚŘUJ je a nepracuj na nich.
 
+   **U velkého checklistu tenhle krok NEDĚLEJ čtením celého souboru.** Řekni si
+   o kolový balíček:
+
+   ```bash
+   cz next --packet
+   ```
+
+   Dostaneš přesně to, co na jedno kolo potřebuješ — Meta, blok předchůdce
+   k auditu (krok 2), vybranou položku verbatim, její `kontext:` rozřešený
+   z archivu, `depends-on` i se stavy, invarianty a Definition of Done **své**
+   sekce a poslední 3 řádky logu. Nic víc. Na referenčním nasazení to je
+   medián 7,5 KB místo 262 KB, tedy 35× méně, a hlavně: **nemusíš soubor
+   grepovat po částech a stavět si obraz z výseku.**
+
+   Balíček **nenahrazuje** tenhle protokol ani `AGENTS.md` — ty čti dál.
+
 2. **Audit předchůdce.** Podle `## Log` najdi poslední položku `[x]` a ověř její
    `proof`: existuje odkazovaný artefakt? projde uvedený příkaz? Když důkaz
    nesedí nebo chybí → **vezmi to za své, ne jen zamítni**: přepni na `[ ]`,

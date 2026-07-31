@@ -71,6 +71,12 @@ def item_block_span(text, id_):
     return m.start(), m.end() + (nm.start() if nm else len(rest))
 
 
+def _stat_title(block):
+    """Název položky z prvního řádku bloku (pro nadpis v archivu)."""
+    m = re.match(rf"^[ \t]*- \[(?:{R.STATE_ALT})\] `{R.ID_PATTERN}`[ \t]*(.*)", block)
+    return m.group(1).strip() if m else ""
+
+
 def set_state(block, new):
     # dtto: starý stav může být dvouznakový (`[>↑]`), nový taky
     return re.sub(rf"(?m)^([ \t]*- \[)(?:{R.STATE_ALT})(\] `)",
@@ -96,6 +102,41 @@ def replace_block(text, id_, newblock):
 def meta_get(text, key, default=None):
     m = re.search(rf"(?m)^- {key}:\s*(.*)$", text)
     return m.group(1).strip() if m else default
+
+
+def meta_int(text, key, default):
+    """Číselné nastavení z ## Meta (`- key: 60`), s fallbackem. Neplatná hodnota =
+    fallback, ne pád: konfigurace nesmí shodit příkaz, který s ní jen počítá."""
+    raw = meta_get(text, key)
+    if raw is None:
+        return default
+    m = re.match(r"\s*(\d+)", str(raw))
+    return int(m.group(1)) if m else default
+
+
+def limit_for(text, flag_value, meta_key, default):
+    """Přepínač > ## Meta > vestavěný default. Výslovné je vždycky silnější než
+    nastavené a nastavené než zabudované."""
+    if flag_value is not None:
+        return int(flag_value)
+    return meta_int(text, meta_key, default)
+
+
+def set_meta(text, key, value):
+    """Nastav `- key: value` v ## Meta. Existující řádek přepíše, jinak přidá na konec
+    sekce. Mimo ## Meta nesahá — klíč stejného jména jinde v souboru zůstane."""
+    m = re.search(r"(?m)^##\s+Meta\s*$", text)
+    if not m:
+        die("## Meta v souboru není — nemám kam nastavení zapsat")
+    rest = text[m.end():]
+    nm = re.search(r"(?m)^(?:## |---\s*$)", rest)
+    end = m.end() + (nm.start() if nm else len(rest))
+    body = text[m.end():end]
+    if re.search(rf"(?m)^- {re.escape(key)}:", body):
+        body = re.sub(rf"(?m)^(- {re.escape(key)}:).*$", rf"\1 {value}", body, count=1)
+    else:
+        body = body.rstrip("\n") + f"\n- {key}: {value}\n"
+    return text[:m.end()] + body + text[end:]
 
 
 def bump_next_id(text):
@@ -183,8 +224,26 @@ def _ensure_and_note(path, text, header):
 
 
 # --------- zapsat s realtime validací ---------
+def max_kb_of(text):
+    """Velikostní strop projektu, nebo None, když ho ještě nikdo nenastavil.
+
+    RÁČNA (R-2): hodnota se nikdy nezvyšuje sama. Existující projekt si ji nastaví
+    `cz sync` na dnešní velikost (nebo 60 KB, co je víc) a `cz slim` ji po každém
+    úspěšném zeštíhlení srazí níž. Nové projekty ji mají v šabloně rovnou na 60.
+    Dokud v ## Meta není, nehlásí se E-FILE-SIZE — v0.9.0 nesmí den po nasazení
+    rozsvítit červenou nad každým běžícím projektem."""
+    raw = meta_get(text, "max-kb")
+    return meta_int(text, "max-kb", None) if raw is not None else None
+
+
 def commit(path, text, changed="změna"):
     errs = R.lint(text, path)
+    try:
+        before = R.read(path)
+    except OSError:
+        before = None
+    if before is not None:
+        errs += R.file_size_errors(text, max_kb_of(before), before)
     if errs:
         print(f"cz: {changed} ZAMÍTNUTA — porušila by konvence:")
         for e in errs:
@@ -213,6 +272,13 @@ def cmd_check(path, a):
     text = R.read(path)
     errs = R.lint(text, path)
     warns = R.lint_warnings(text, path)
+    cap = max_kb_of(text)
+    errs += R.file_size_errors(text, cap)
+    if cap is None and len(text.encode()) > R.FILE_MAX_KB_DEFAULT * 1024:
+        warns.append(f"W-FILE-SIZE-UNSET: soubor má {len(text.encode()) // 1024} KB a "
+                     f"`max-kb` v ## Meta není — velikost tedy nikdo nehlídá. "
+                     f"Natáhni ráčnu: `cz sync --arm-size` (nastaví strop na dnešek "
+                     f"a dál už jen dolů, `cz slim` ho sráží)")
     [print(f"⚠ {w}") for w in warns]            # W-* neshazují check (SPEC § 5.3)
     # --since: kontrola KOLA, ne jen souboru. `validate()` umí runner ve své
     # smyčce — jenže kdo pouští kola ručním spawnem agenta, ten skrz loop()
@@ -233,13 +299,403 @@ def cmd_check(path, a):
 
 
 def cmd_next(path, a):
+    """Položka, na které se má pracovat. U deštníku `[>↑]` rozbalí subchecklist a vrátí
+    první splnitelné DÍTĚ i s cestou k souboru (T-322) — `next` slibuje položku k práci,
+    ne ukazatel na jiný soubor. Nerozlišitelný deštník (chybí cíl / víc souborů / cyklus)
+    se přeskočí s hláškou, nikdy nespadne.
+
+    S `--packet` místo bloku vytiskne celý kolový balíček (R-1) — ze STEJNÉ selekce,
+    aby `cz next` a `cz next --packet` nemohly ukázat na dvě různé položky."""
     text = R.read(path)
-    nid = R.next_actionable(text)
+    nid, nfile, notes = R.next_actionable_deep(text, path)
+    if getattr(a, "packet", False) or getattr(a, "batch", None):
+        return cmd_packet(path, a, (nid, nfile, notes))
+    for note in notes:
+        print(f"cz: pozor — {note}")
     if not nid:
         print("cz: žádný splnitelný [ ] úkol (deadlock/hotovo). Mrkni na ## Nahlášené.")
         return
-    s, e = item_block_span(text, nid)
-    print(text[s:e].rstrip())
+    if nfile and os.path.abspath(nfile) != os.path.abspath(path):
+        rel = os.path.relpath(os.path.abspath(nfile), os.path.dirname(os.path.abspath(path)))
+        print(f"cz: {nid} je dítě deštníku a leží v {rel} — kolo se odehraje TAM "
+              f"(LCL krok 3). Práce s ním: cz -f {rel} …")
+        text = R.read(nfile)
+    span = item_block_span(text, nid)
+    if not span:                                              # pragma: no cover
+        print(f"cz: {nid} je na řadě, ale jeho blok se v souboru nenašel — mrkni ručně.")
+        return
+    print(text[span[0]:span[1]].rstrip())
+
+
+# --------- kolový balíček: soběstačný vstup pro JEDNO kolo (R-1) ---------
+# Měřeno v mBlue 31. 7. 2026: kolo načetlo CHECKLIST.md (262 KB ≈ 74k tokenů) plus
+# round prompt plus AGENTS.md plus kontext z archivu = ~90–110k tokenů vstupní daně,
+# NEŽ napsalo první řádek kódu. Při 260 kolech ≈ 25 M tokenů jen na hledání jedné
+# položky ve frontě. A hůř než náklad je chování: soubor nejde přečíst jedním čtením
+# (limit nástrojů 256 KB), takže kolo grepovalo po částech a stavělo si obraz z výseku.
+#
+# Balíček obsahuje VÝHRADNĚ to, co kolo na jednu položku potřebuje. Co v něm schválně
+# NENÍ: ostatní položky, archiv jako celek, historie logu, sekce, kterých se položka
+# netýká — a taky round prompt a AGENTS.md, které kolo čte dál (balíček nahrazuje
+# CHECKLIST.md, ne prompt).
+PACKET_MAX_KB = 20
+# Dávkové kolo (5–10 souvisejících položek) nemá jak se vejít do stropu psaného pro
+# JEDNU položku: „položku verbatim" balíček vynechat nesmí, a sedm bloků z mBlue váží
+# 23 KB samo o sobě. Strop proto škáluje: první položka za plný, každá další za tenhle
+# příspěvek. Sdílené části (invarianty, DoD, log, audit) se platí jen jednou, protože
+# jsou deduplikované. Výslovné `--max-kb` má vždycky přednost.
+PACKET_BATCH_KB = 8
+_MD_LINK_RE = re.compile(r"\[[^\]]*\]\(([^)\s]+\.md(?:#[^)\s]*)?)\)")
+
+
+def _section_at(text, pos):
+    """(začátek, konec, nadpis) ## sekce, ve které leží pozice. None mimo sekce."""
+    last = None
+    for m in re.finditer(r"(?m)^##\s+(\S.*)$", text):
+        if m.start() > pos:
+            return (last[0], m.start(), last[1]) if last else None
+        last = (m.start(), m.group(1).strip())
+    return (last[0], len(text), last[1]) if last else None
+
+
+def _section_notes(text, sec):
+    """Popisné `>` řádky sekce — tady žijí invarianty (`INV-`), Definition of Done
+    i rozhodnutí typu „cílové prostředí je staging".
+
+    R-1 chce „jen ty invarianty, které se položky týkají". Jemnější granularita než
+    SEKCE ale neexistuje: v mBlue nemá `INV-` žádný definiční seznam, jsou to prózové
+    odkazy roztroušené v textu (`INV-7`, `INV-22`, `INV-24`…). Sekce je tedy nejmenší
+    celek, který jde vybrat strojově — a je to týž celek, který jako „invarianty +
+    popisné řádky" počítala verifikace R259."""
+    if not sec:
+        return []
+    body = text[sec[0]:sec[1]]
+    return [l.rstrip() for l in body.splitlines() if l.lstrip().startswith(">")]
+
+
+def _archive_block(fpath, id_):
+    """Blok `### <ID>` z archivního souboru, verbatim. Končí na dalším nadpisu téže
+    nebo vyšší úrovně."""
+    try:
+        atext = R.read(fpath)
+    except OSError:
+        return None
+    m = re.search(rf"(?m)^(#{{2,6}})\s+`?{re.escape(id_)}`?\b.*$", atext)
+    if not m:
+        return None
+    level = len(m.group(1))
+    rest = atext[m.end():]
+    nm = re.search(rf"(?m)^#{{1,{level}}}\s+\S", rest)
+    return atext[m.start():m.end() + (nm.start() if nm else len(rest))].rstrip()
+
+
+def _resolve_kontext(path, block, id_):
+    """Pole `kontext:` odkazuje do archivu — vlož ten blok INLINE, ne odkaz.
+    Vrací [(popisek zdroje, text bloku)]. Odkazy, které se nepodařilo rozřešit,
+    se vrací jako hláška, ne jako ticho."""
+    m = re.search(r"(?m)^[ \t]*- kontext:[ \t]*(.*)$", block)
+    if not m:
+        return [], []
+    d = os.path.dirname(os.path.abspath(path)) or "."
+    out, notes = [], []
+    seen = set()
+    for target in _MD_LINK_RE.findall(m.group(1)):
+        fname = target.split("#", 1)[0]
+        if fname in seen:
+            continue
+        seen.add(fname)
+        fpath = os.path.join(d, fname)
+        if not os.path.exists(fpath):
+            notes.append(f"kontext: {fname} neexistuje — nerozřešeno")
+            continue
+        blk = _archive_block(fpath, id_)
+        if blk is None:
+            notes.append(f"kontext: v {fname} není kotva `### {id_}` — nerozřešeno")
+            continue
+        out.append((fname, blk))
+    return out, notes
+
+
+def _deps_resolved(text, block):
+    """`depends-on` rozřešené na `ID · stav · titulek`, ne jen ID."""
+    m = re.search(r"(?m)^[ \t]*- depends-on:[ \t]*(.*)$", block)
+    if not m:
+        return []
+    by_id = {i: (s, n) for (s, i, n, _b) in _stat_blocks(text)}
+    out = []
+    for d in re.findall(R.ID_PATTERN, m.group(1)):
+        s, n = by_id.get(d, ("?", "— není v tomhle souboru (subchecklist?)"))
+        out.append(f"{d} · [{s}] · {_short(n, 80)}")
+    return out
+
+
+def _packet_meta(root_text, text, is_sub):
+    """Meta balíčku. U dítěte deštníku se to ROZPADÁ NA DVA ZDROJE a je to podstatné:
+
+    - `round` a `version` drží KOŘENOVÝ checklist — čítač kola je jeden pro celou smyčku;
+      subchecklist ho nemá a brát ho odtamtud znamená hlásit „kolo 0", když je 260.
+    - `next-id` drží CÍLOVÝ soubor — děti mají vlastní řadu a globální `next-id` se kvůli
+      nim neposouvá (invariant 8).
+    - `lock` je potřeba znát na obou: kolo píše do cílového souboru, ale `cz add` a spol.
+      se dívají na kořenový."""
+    out = [f"round: {meta_get(root_text, 'round', '—')}",
+           f"next-id: {meta_get(text, 'next-id', '—')}",
+           f"lock: {meta_get(text, 'lock', '—')}",
+           f"version: {meta_get(root_text, 'version', '—')}"]
+    if is_sub:
+        out[1] += "   (vlastní řada dítěte — globální next-id se kvůli němu neposouvá)"
+        out[2] += f"   · zámek kořenového CHECKLIST.md: {meta_get(root_text, 'lock', '—')}"
+    return out
+
+
+def build_packet(path, ids=None, sel=None):
+    """Podklad pro jedno kolo — ČISTÝ STAVITEL: co je na řadě, nerozhoduje.
+
+    Buď dostane výslovný seznam `ids` (dávkové kolo), nebo `sel` = `(id, soubor, hlášky)`
+    od toho, kdo selekci udělal. Rozhodovat „co je na řadě" smí v `cz` jedno jediné
+    místo (`cmd_next`) plus `gather_stats`; kdyby to uměl i balíček, měl by nástroj tři
+    zdroje pravdy o pořadí práce a dřív nebo později by si každý hlásil něco jiného.
+    Hlídá to kontrakt `test_umbrella_next.py::TestStatsStaysConsistent`."""
+    root_text = R.read(path)
+    notes = []
+    if ids:
+        target_path, work_ids = path, list(ids)
+    else:
+        nid, nfile, nnotes = sel if sel else (None, None, [])
+        notes += list(nnotes)
+        if not nid:
+            return None, notes
+        target_path, work_ids = (nfile or path), [nid]
+    text = R.read(target_path) if os.path.abspath(target_path) != os.path.abspath(path) \
+        else root_text
+
+    items = []
+    for id_ in work_ids:
+        span = item_block_span(text, id_)
+        if not span:
+            notes.append(f"{id_}: blok se v {os.path.basename(target_path)} nenašel — vynechán")
+            continue
+        block = text[span[0]:span[1]].rstrip()
+        sec = _section_at(text, span[0])
+        ctx, cnotes = _resolve_kontext(target_path, block, id_)
+        notes += cnotes
+        items.append({"id": id_, "block": block,
+                      "section": sec[2] if sec else None,
+                      "section_span": (sec[0], sec[1]) if sec else None,
+                      "kontext": ctx, "deps": _deps_resolved(text, block)})
+    if not items:
+        return None, notes
+
+    # Invarianty a DoD deduplikovaně přes všechny sekce dávky (přejímka --batch:
+    # každý invariant a každý řádek DoD PRÁVĚ JEDNOU, ne u každé položky znovu).
+    sections, seen_sec = [], set()
+    for it in items:
+        if it["section_span"] and it["section"] not in seen_sec:
+            seen_sec.add(it["section"])
+            sections.append({"name": it["section"],
+                             "notes": _section_notes(text, it["section_span"])})
+
+    log_lines = [l for l in R.read_log(target_path).splitlines() if l.strip().startswith("- ")]
+    if not log_lines:
+        log_lines = _log_section_lines(text) or \
+            [l for l in R.read_log(path).splitlines() if l.strip().startswith("- ")]
+
+    prev = last_closed(target_path, text)
+    is_sub = os.path.abspath(target_path) != os.path.abspath(path)
+    packet = {
+        "round": R.get_round(root_text),
+        "file": os.path.relpath(os.path.abspath(target_path),
+                                os.path.dirname(os.path.abspath(path))),
+        "is_subchecklist": is_sub,
+        "meta": _packet_meta(root_text, text, is_sub),
+        "items": items,
+        "sections": sections,
+        "log": log_lines[-3:],
+        "predecessor": ({"id": prev[0], "state": prev[1], "log": prev[2], "block": prev[3]}
+                        if prev else None),
+        "notes": notes,
+    }
+    capped = _cap_log(packet)
+    if capped:
+        packet["notes"].append(capped)
+    return packet, packet["notes"]
+
+
+def render_packet(p):
+    """Markdown podoba balíčku. Pořadí je záměrné: čím kolo začíná, to je nahoře."""
+    L = []
+    head = f"# Kolový balíček — kolo {p['round']}"
+    if len(p["items"]) > 1:
+        head += f" · dávka {len(p['items'])} položek"
+    L += [head, ""]
+    L += [f"> Soubor, ve kterém se kolo odehraje: `{p['file']}`"]
+    if p["is_subchecklist"]:
+        L += ["> Je to **subchecklist deštníku** — pracuj s ním přes `cz -f "
+              f"{p['file']} …` (LCL krok 3)."]
+    L += ["> `CHECKLIST.md` otevírat nemusíš: všechno, co kolo potřebuje, je níž.", ""]
+
+    L += ["## Meta", ""] + [f"- {x}" for x in p["meta"]] + [""]
+
+    if p["predecessor"]:
+        pr = p["predecessor"]
+        L += ["## Audit předchůdce (krok 2)", "",
+              f"Poslední uzavřená položka: **{pr['id']}** `[{pr['state']}]`. "
+              f"Ověř její `proof` dřív, než začneš svou — 84 REOPEN za 260 kol vzniklo tady.", ""]
+        if pr["log"]:
+            L += [f"- log: {_short(pr['log'], 200)}", ""]
+        L += ["```markdown", pr["block"], "```", ""]
+
+    L += [f"## Položka{'y' if len(p['items']) > 1 else ''} k práci", ""]
+    for it in p["items"]:
+        L += [f"### {it['id']}", "", "```markdown", it["block"], "```", ""]
+        if it["deps"]:
+            L += ["**depends-on:**", ""] + [f"- {d}" for d in it["deps"]] + [""]
+        for fname, blk in it["kontext"]:
+            L += [f"**Kontext z `{fname}` (vloženo inline):**", "", blk, ""]
+
+    for s in p["sections"]:
+        if not s["notes"]:
+            continue
+        L += [f"## Sekce „{s['name']}\" — invarianty, Definition of Done a rozhodnutí", ""]
+        L += s["notes"] + [""]
+
+    if p["log"]:
+        L += ["## Log — poslední 3 kola", ""] + p["log"] + [""]
+
+    if p["notes"]:
+        L += ["## Hlášky nástroje", ""] + [f"- ⚠ {n}" for n in p["notes"]] + [""]
+    return "\n".join(L).rstrip() + "\n"
+
+
+def _packet_bytes(p):
+    return len(render_packet(p).encode("utf-8"))
+
+
+# Značka řezu. Slouží i jako ZÁBRANA PROTI OPAKOVANÉMU ŘEZU: zkrácený blok bývá pořád
+# největší (jeden `verify:` řádek má v mBlue klidně 10 KB, takže se „zkrácením" nezmenší),
+# a bez téhle kontroly by se řezal donekonečna — `cz next --packet --batch` se zaseklo.
+CUT_MARK = "⚠ **ZKRÁCENO**"
+
+
+def _shrink_kontext(p):
+    """Nejdelší dosud nezkrácený `kontext:` → hlavička + odkaz. None, když není co řezat."""
+    biggest, where = 0, None
+    for it in p["items"]:
+        for idx, (_fname, blk) in enumerate(it["kontext"]):
+            if CUT_MARK in blk:
+                continue
+            if len(blk.encode()) > biggest:
+                biggest, where = len(blk.encode()), (it, idx)
+    if where is None or biggest < 600:
+        return None
+    it, idx = where
+    fname, blk = it["kontext"][idx]
+    head = "\n".join(blk.splitlines()[:8])
+    it["kontext"][idx] = (fname, head + f"\n\n{CUT_MARK} — celý blok "
+                          f"({biggest // 1024 or 1} KB) je v `{fname}` pod kotvou "
+                          f"`### {it['id']}`. Když ho kolo potřebuje celý, přečti si ho tam.")
+    return f"{it['id']} · kontext z {fname} zkrácen ({biggest // 1024 or 1} KB)"
+
+
+def _cap_log(p):
+    """Řádky logu na strop z R-4 — VŽDYCKY, ne až pod tlakem stropu balíčku.
+
+    Log v balíčku je ODVOZENÝ POHLED: soubor zůstává netknutý, takže se tady nic
+    neztrácí, a R-4 už prohlásila 200 znaků za dost na to, k čemu log slouží
+    (audit posledních tří kol). Bez tohohle platí každý balíček nad projektem
+    z doby před R-4 plnou cenu starých řádků: v mBlue 6,9 KB, tedy polovinu
+    celého balíčku, u každého kola dokola."""
+    # Pozor na značku: zkrácený řádek je o ni DELŠÍ než strop, takže bez téhle
+    # podmínky by se řezal donekonečna (a `cz next --packet` by se zaseklo).
+    mark = " … " + CUT_MARK
+    longs = [i for i, l in enumerate(p["log"])
+             if len(l) > R.LOG_LINE_MAX_CHARS and not l.endswith(mark)]
+    if not longs:
+        return None
+    for i in longs:
+        p["log"][i] = p["log"][i][:R.LOG_LINE_MAX_CHARS] + mark
+    return (f"log: {len(longs)} ze 3 řádků zkráceno na {R.LOG_LINE_MAX_CHARS} znaků "
+            f"(celé jsou v {os.path.basename(R.log_path_for('CHECKLIST.md'))} — psané před R-4)")
+
+
+def _shrink_predecessor(p):
+    """Blok předchůdce → hlavička + `cz last`. Audit ho má vidět, ale když se nevejde,
+    je to jediná složka balíčku, která má jednopříkazovou náhradu."""
+    pr = p.get("predecessor")
+    if not pr or len(pr["block"].encode()) < 600 or pr.get("_cut"):
+        return None
+    n = len(pr["block"].encode())
+    pr["block"] = "\n".join(pr["block"].splitlines()[:10]) + \
+        f"\n\n{CUT_MARK} ({n // 1024 or 1} KB) — celý blok předchůdce: `cz last`."
+    pr["_cut"] = True
+    return f"audit předchůdce {pr['id']} zkrácen ({n // 1024 or 1} KB)"
+
+
+def fit_packet(p, max_bytes):
+    """Vejdi se do stropu. Řeže se v pořadí od nejméně bolestivého:
+    rozřešený `kontext:` (v mBlue medián 2,9 KB, nejdelší 17,8 KB) → dlouhé řádky logu
+    → blok předchůdce. **Blok samotné položky se nezkracuje nikdy** — to je to, kvůli
+    čemu balíček vzniká.
+
+    ZÁMĚRNĚ NEPADÁ, dokud je co zkrátit. Tvrdý pád „nevypíšu nic" by znamenal kolo,
+    které nemá jak pokročit — a ten případ není hypotetický: 7 % otevřených položek
+    mBlue mělo balíček přes 20 KB a `T-035` má sama o sobě 24 KB. Zkrácení je vždycky
+    HLASITÉ (`⚠ ZKRÁCENO` + kde je zbytek), nikdy tiché."""
+    cut = []
+    for step in (_shrink_kontext, _shrink_predecessor):
+        while _packet_bytes(p) > max_bytes:
+            did = step(p)
+            if not did:
+                break
+            cut.append(did)
+        if _packet_bytes(p) <= max_bytes:
+            break
+    if cut:
+        p["notes"] = list(p["notes"]) + cut
+    return p, cut
+
+
+def cmd_packet(path, a, sel=None):
+    """`cz next --packet` — soběstačný vstup pro jedno kolo. `sel` je výsledek selekce
+    od `cmd_next`; balíček ji nedělá sám (viz build_packet)."""
+    ids = None
+    if getattr(a, "batch", None):
+        ids = [x.strip() for x in a.batch.split(",") if x.strip()]
+        if not ids:
+            die("--batch chce seznam ID oddělený čárkou (např. T-337,T-338)")
+    p, notes = build_packet(path, ids, sel)
+    if p is None:
+        for n in notes:
+            print(f"cz: pozor — {n}")
+        die("není z čeho postavit balíček (žádná položka na řadě, nebo ID nenalezena)")
+
+    base = limit_for(R.read(path), getattr(a, "max_kb", None), "max-packet-kb", PACKET_MAX_KB)
+    cap_kb = base if getattr(a, "max_kb", None) else base + PACKET_BATCH_KB * (len(p["items"]) - 1)
+    p, cut = fit_packet(p, cap_kb * 1024)
+    size = _packet_bytes(p)
+    if size > cap_kb * 1024:
+        die(f"E-PACKET-TOO-BIG: balíček má {size // 1024} KB, strop je {cap_kb} KB, "
+            f"a už není co zkrátit.\n"
+            f"    Co ho nafukuje:\n"
+            + "\n".join(f"      - {it['id']}: položka {len(it['block'].encode())} B"
+                        for it in p["items"])
+            + f"\n      - sekce (invarianty/DoD): "
+              f"{sum(len('\n'.join(s['notes']).encode()) for s in p['sections'])} B"
+            + f"\n      - log (3 řádky): {len('\n'.join(p['log']).encode())} B\n"
+            f"    Položka sama je moc velká — rozpadni ji (`cz split`), nebo vědomě "
+            f"zvedni strop: --max-kb N.")
+
+    if getattr(a, "json", False):
+        out = json.dumps(p, ensure_ascii=False, indent=2)
+    else:
+        out = render_packet(p)
+    if getattr(a, "out", None):
+        with open(a.out, "w", encoding="utf-8") as f:
+            f.write(out if out.endswith("\n") else out + "\n")
+        print(f"cz: balíček → {a.out}  ({size // 1024} KB, {len(p['items'])} položek"
+              + (f", {len(cut)}× zkráceno" if cut else "") + ")")
+        return
+    print(out, end="" if out.endswith("\n") else "\n")
 
 
 def cmd_add(path, a):
@@ -278,6 +734,60 @@ def cmd_add(path, a):
     die(f"add se 3× nepovedl ({last_msg}) — běží kolo? Zkus po jeho konci.")
 
 
+# --------- dlouhá pole → archiv, do živého souboru stub + odkaz (R-2) ---------
+FIELD_MAX_LINES = 10
+ARCHIVE_DEFAULTS = {"done": "CHECKLIST_DONE.md", "live": "CHECKLIST_QUESTIONS.md"}
+
+
+def _archive_file(text, kind):
+    """Cíl archivu z ## Meta (`archive-done:` / `archive-live:`), jinak konvence."""
+    return meta_get(text, f"archive-{kind}", ARCHIVE_DEFAULTS[kind])
+
+
+def _archive_put(path, fname, id_, title, body):
+    """Ulož text do archivu pod kotvu `### <ID>` a vrať odkaz do živého souboru.
+
+    NIKDY nepřepisuje: existující kotva se doplní o další zápis pod oddělovačem.
+    Archiv je jediná kopie toho textu — přepsat ho znamená ztratit ho, což je přesně
+    ten způsob, jakým v mBlue zmizelo 8 ze 13 sekcí (29.–30. 7.)."""
+    d = os.path.dirname(os.path.abspath(path)) or "."
+    fpath = os.path.join(d, fname)
+    stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d")
+    try:
+        atext = R.read(fpath)
+    except OSError:
+        atext = f"# Archiv — {os.path.basename(fname)}\n\n"
+    entry = f"\n_{stamp}:_\n\n{body.rstrip()}\n"
+    m = re.search(rf"(?m)^###\s+`?{re.escape(id_)}`?\b.*$", atext)
+    if m:
+        rest = atext[m.end():]
+        nm = re.search(r"(?m)^###\s+\S", rest)
+        end = m.end() + (nm.start() if nm else len(rest))
+        atext = atext[:end].rstrip("\n") + "\n" + entry + "\n" + atext[end:]
+    else:
+        atext = atext.rstrip("\n") + f"\n\n### {id_}{(' — ' + title) if title else ''}\n{entry}"
+    R.atomic_write(fpath, atext)
+    return f"[{fname}]({fname}#{id_.lower().replace('.', '')})"
+
+
+def _field_or_archive(path, text, id_, title, field, value, kind, cap=None):
+    """Krátká hodnota jde do živého souboru; delší než `max-field-lines` do archivu
+    a do živého souboru jen stub + odkaz.
+
+    Tohle je to, čím R-2 zastavuje pilu u zdroje: politika „tenký checklist = mapa,
+    ne archiv" se přestane spoléhat na to, že si ji každé kolo přečte v hlavičce."""
+    cap = cap if cap is not None else meta_int(text, "max-field-lines", FIELD_MAX_LINES)
+    lines = [l for l in value.splitlines() if l.strip()]
+    if len(lines) <= cap:
+        # I krátká víceřádková hodnota musí zůstat ODSAZENÁ, jinak neodsazený řádek
+        # ukončí blok položky a zbytek textu vypadne z položky ven.
+        return value if len(lines) <= 1 else lines[0] + "\n" + "\n".join(
+            f"    {l.lstrip()}" for l in lines[1:])
+    link = _archive_put(path, _archive_file(text, kind), id_, title, value)
+    head = lines[0].strip()
+    return f"{_short(head, 120)} → plný text v archivu: {link}"
+
+
 def cmd_done(path, a):
     if not a.proof:
         die("done vyžaduje --proof (bez důkazu to neprojde)")
@@ -285,31 +795,45 @@ def cmd_done(path, a):
     span = item_block_span(text, a.id)
     if not span: die(f"{a.id} nenalezeno")
     blk = text[span[0]:span[1]]
-    blk = set_field(set_state(blk, "x"), "proof", a.proof)
+    title = _stat_title(blk)
+    proof = _field_or_archive(path, text, a.id, title, "proof", a.proof, "done")
+    blk = set_field(set_state(blk, "x"), "proof", proof)
     commit(path, replace_block(text, a.id, blk), f"done {a.id}")
 
 
 def cmd_block(path, a):
     text = R.read(path); span = item_block_span(text, a.id)
     if not span: die(f"{a.id} nenalezeno")
-    blk = set_field(set_state(text[span[0]:span[1]], "!"), "blocker", a.blocker)
-    commit(path, replace_block(text, a.id, blk), f"block {a.id}")
+    blk = text[span[0]:span[1]]
+    blocker = _field_or_archive(path, text, a.id, _stat_title(blk), "blocker",
+                                a.blocker, "live")
+    commit(path, replace_block(text, a.id, set_field(set_state(blk, "!"), "blocker", blocker)),
+           f"block {a.id}")
 
 
 def cmd_ask(path, a):
     text = R.read(path); span = item_block_span(text, a.id)
     if not span: die(f"{a.id} nenalezeno")
-    blk = set_state(text[span[0]:span[1]], "Q").rstrip("\n").split("\n")
-    ins = ["  - questions:"] + [f"    - {q}" for q in a.q]
-    blk[1:1] = ins
+    raw = text[span[0]:span[1]]
+    title = _stat_title(raw)
+    cap = meta_int(text, "max-field-lines", FIELD_MAX_LINES)
+    qs = list(a.q)
+    if len(qs) > cap or sum(len(q.splitlines()) for q in qs) > cap:
+        link = _archive_put(path, _archive_file(text, "live"), a.id, title,
+                            "\n".join(f"- {q}" for q in qs))
+        qs = [f"{_short(qs[0], 120)} → všech {len(a.q)} otázek v archivu: {link}"]
+    blk = set_state(raw, "Q").rstrip("\n").split("\n")
+    blk[1:1] = ["  - questions:"] + [f"    - {q}" for q in qs]
     commit(path, replace_block(text, a.id, "\n".join(blk)), f"ask {a.id}")
 
 
 def cmd_dispute(path, a):
     text = R.read(path); span = item_block_span(text, a.id)
     if not span: die(f"{a.id} nenalezeno")
-    blk = set_field(set_state(text[span[0]:span[1]], "D"), "dispute", a.why)
-    commit(path, replace_block(text, a.id, blk), f"dispute {a.id}")
+    blk = text[span[0]:span[1]]
+    why = _field_or_archive(path, text, a.id, _stat_title(blk), "dispute", a.why, "live")
+    commit(path, replace_block(text, a.id, set_field(set_state(blk, "D"), "dispute", why)),
+           f"dispute {a.id}")
 
 
 def _slugify(name, max_len=40):
@@ -525,6 +1049,9 @@ _SKELETON = """<!-- lcl:v1 -->
 - round: 0
 - next-id: T-004
 - lock: none
+- max-kb: 60
+- max-field-lines: 10
+- max-log-chars: 200
 
 <!-- @cz:konvence -->
 ## Konvence
@@ -713,7 +1240,34 @@ def _drift_report(path, root):
     print("    (přepsat kostru jde jen s `--force`; jinak checklist patří projektu, ne nástroji.)")
 
 
+def _arm_ratchet(path, a):
+    """Natáhni velikostní ráčnu (R-2). Bez čísla ji nastaví na dnešek (nebo 60 KB, co je
+    víc) — existující projekt tím dostane tvrdý strop proti DALŠÍMU růstu, aniž by mu
+    v0.9.0 den po nasazení zčervenal check. Nahoru se hodnota sama nikdy nepohne."""
+    text = R.read(path)
+    now_kb = -(-len(text.encode()) // 1024)          # zaokrouhli nahoru
+    cur = max_kb_of(text)
+    want = a.max_kb if a.max_kb is not None else max(R.FILE_MAX_KB_DEFAULT, now_kb)
+    if cur is not None and want > cur and not a.force:
+        die(f"ráčna jde jen dolů: dnešní max-kb je {cur}, chceš {want}. "
+            f"Zvýšit se dá jen vědomě: --force")
+    R.atomic_write(path, set_meta(text, "max-kb", want))
+    head = "nastaveno" if cur is None else f"změněno z {cur}"
+    print(f"cz: max-kb {head} na {want} KB (soubor má dnes {now_kb} KB).")
+    if want >= now_kb:
+        print(f"    Soubor teď smí být max {want} KB. Zápis, který ho nad stropem ještě "
+              f"zvětší, cz odmítne; zmenšující projde vždycky.")
+    else:
+        print(f"    ⚠ Soubor je nad stropem — `cz check` bude červený, dokud ho "
+              f"nezeštíhlíš (`cz slim`).")
+    print(f"    `cz slim` bude strop po každém zeštíhlení srážet níž.")
+
+
 def cmd_sync(path, a):
+    if getattr(a, "arm_size", False):
+        if not os.path.exists(path):
+            die(f"{path} neexistuje — ráčnu jde natáhnout až nad založeným checklistem")
+        return _arm_ratchet(path, a)
     # UŽ EXISTUJE → read-only drift report; czechlist v hotovém projektu není zdroj pravdy
     if os.path.exists(path) and not a.force:
         root = os.path.dirname(os.path.abspath(path)) or "."
@@ -968,6 +1522,11 @@ def gather_stats(path):
                       "text": f"drift: {n_since} commitů od posledního lcl kola — mrkni na cz sync"})
 
     front = R.actionable_frontier(text)
+    # `next` je KONKRÉTNÍ položka k práci (deštník rozbalený na dítě, T-322), kdežto
+    # `frontier` počítá pracovní proudy — deštník v něm je jeden, protože jeho děti
+    # serializuje pravidlo „jedno kolo = jedno dítě". Obojí musí vycházet z týchž
+    # funkcí runneru, ať `cz next` a `cz stats` nehlásí dvě různé věci.
+    next_id, next_file, next_notes = R.next_actionable_deep(text, path)
     return {
         "project": _project_name(root, None),
         "round": R.get_round(text), "phase": R.project_phase(text),
@@ -981,7 +1540,12 @@ def gather_stats(path):
                      for nm, c, n in _section_stats(text)],
         "subchecklists": [{"id": sid, "file": rel, "counts": _count_states(bs),
                            "total": len(bs)} for sid, rel, bs in sub_blocks],
-        "frontier": front, "next": R.next_actionable(text),
+        "frontier": front, "next": next_id,
+        "next_file": (os.path.relpath(os.path.abspath(next_file),
+                                      os.path.dirname(os.path.abspath(path)))
+                      if next_file and os.path.abspath(next_file) != os.path.abspath(path)
+                      else None),
+        "next_notes": next_notes,
         "parallel_marked": sorted(i for i in front if i in R.marked_parallel(text)),
         "lock": ({"target": h[0], "agent": h[1], "since": h[2],
                   "stale": R.lock_is_stale(h)} if h else None),
@@ -1022,9 +1586,14 @@ def cmd_stats(path, a):
         if d["parallel_marked"]:
             line += f", z toho parallel-with: {len(d['parallel_marked'])}"
         print(line)
-        print(f"            další na řadě: {d['next']}")
+        nxt = f"            další na řadě: {d['next'] or '—'}"
+        if d.get("next_file"):
+            nxt += f"  (dítě deštníku v {d['next_file']})"
+        print(nxt)
+        for note in d.get("next_notes", []):
+            print(f"            ⚠ {note}")
     else:
-        print("  fronta:   žádný splnitelný [ ] úkol — hotovo, nebo vše čeká na člověka")
+        print("  fronta:   žádná položka na řadě — hotovo, nebo vše čeká na člověka")
     if d["lock"]:
         lk = d["lock"]
         print(f"  zámek:    {lk['target']}@{lk['agent']}"
@@ -1036,6 +1605,281 @@ def cmd_stats(path, a):
             print(f"    - {_short(f_['text'])}")
     else:
         print("  ✔ nic nehoří — žádný spor, otázka, blokace ani hlášení. Smyčka může běžet.")
+
+
+# --------- slim: zeštíhlení souboru jako FUNKCE NÁSTROJE, ne jednorázový skript ---------
+# R259 (mBlue, 30. 7. 2026) zmenšil CHECKLIST.md 570 → 226 KB jednorázovým skriptem
+# napsaným v projektu. Klíčová znalost z jeho logu: dělal to STRUKTURÁLNÍ PARSER (blok
+# položky končí na prvním neodsazeném neprázdném řádku), NE dělení podle položek —
+# „přesně proto, že tak 29.–30. 7. zmizelo 8 z 13 sekcí". Ta znalost žila v jednom
+# logovém řádku jednoho projektu. Tady je z ní kód a testy.
+
+
+def _size(n):
+    """Velikost lidsky. U malých souborů má „0 KB" vedle „−73 %" nulovou vypovídací
+    hodnotu — a `cz slim` se pouští právě tehdy, když na číslech záleží."""
+    return f"{n / 1024:.0f} KB" if n >= 10 * 1024 else f"{n} B"
+
+
+def structural_span(text, start):
+    """Konec bloku, který začíná na `start`: PRVNÍ neodsazený neprázdný řádek.
+
+    Tohle je ten rozdíl, na kterém stojí celý slim. `item_block_span` končí na výčtu
+    značek (`- [`, `## `, `> `, `---`); cokoli jiného v prvním sloupci — nadpis `###`,
+    tučný odstavec, tabulka — by přeteklo do bloku a odstěhovalo se s ním pryč. Přesně
+    takhle v mBlue zmizelo 8 ze 13 sekcí i s invarianty."""
+    nl = text.find("\n", start)
+    if nl == -1:
+        return len(text)
+    pos = nl + 1
+    while pos < len(text):
+        eol = text.find("\n", pos)
+        eol = len(text) if eol == -1 else eol
+        line = text[pos:eol]
+        if line.strip() and not line[:1].isspace():
+            return pos
+        pos = eol + 1
+    return len(text)
+
+
+def _slim_items(text):
+    """[(id, stav, začátek, konec, blok)] přes strukturální parser."""
+    out = []
+    for m in re.finditer(rf"(?m)^- \[({R.STATE_ALT})\] `({R.ID_PATTERN})`", text):
+        end = structural_span(text, m.start())
+        out.append((m.group(2), m.group(1), m.start(), end, text[m.start():end]))
+    return out
+
+
+def _desc_lines(text):
+    """Popisné `>` řádky MIMO bloky položek — tady žijí invarianty a Definition of Done.
+    Slim se jich nesmí dotknout ani omylem."""
+    spans = [(s, e) for (_i, _st, s, e, _b) in _slim_items(text)]
+    out = []
+    for m in re.finditer(r"(?m)^>.*$", text):
+        if not any(s <= m.start() < e for s, e in spans):
+            out.append(m.group(0).rstrip())
+    return out
+
+
+def _fingerprint(text):
+    """Otisk toho, co slim NESMÍ změnit (verifikace R259)."""
+    import hashlib
+
+    def sha(xs):
+        return hashlib.sha256("\n".join(xs).encode()).hexdigest()[:16]
+
+    secs = [m.group(0).strip() for m in re.finditer(r"(?m)^##\s+\S.*$", text)]
+    desc = _desc_lines(text)
+    ids = [i for (i, _s, _a, _b, _c) in _slim_items(text)]
+    return {
+        "sekce (počet + pořadí)": f"{len(secs)}·{sha(secs)}",
+        "popisné `>` řádky": f"{len(desc)}·{sha(desc)}",
+        "invarianty INV-": sha([l for l in desc if "INV-" in l]),
+        "Definition of Done": str(sum(1 for l in desc if "Definition of Done" in l)),
+        "ID položek (počet + pořadí)": f"{len(ids)}·{sha(ids)}",
+    }
+
+
+def _stats_fingerprint(path, text):
+    """`cz stats` musí po zeštíhlení hlásit TÁŽ čísla. Počítá se z textu, ne ze souboru."""
+    blocks = _stat_blocks(text)
+    return {
+        "counts": _count_states(blocks),
+        "total": len(blocks),
+        "done": sum(1 for (s, _i, _n, _b) in blocks if s == "x"),
+        "open": sum(1 for (s, _i, _n, _b) in blocks if s in R.OPEN_STATES),
+        "frontier": R.actionable_frontier(text),
+    }
+
+
+def _has_commit_proof(block):
+    """Proof odkazuje na commit? Jen takový blok se smí sbalit — commit přežije,
+    kdežto sbalená analýza/měření je nenávratně pryč (mBlue R63, CZECHLIST_FEEDBACK §4).
+    Táž podmínka drží R-8: proof mimo git slim nikdy nesbalí."""
+    m = re.search(r"(?ms)^[ \t]*- proof:(.*?)(?=^[ \t]*- \w[\w-]*:|\Z)", block)
+    return bool(m) and bool(R._COMMIT_PROOF_RE.search(m.group(1)))
+
+
+SLIM_MIN_BYTES = 400
+# Povinné pole každého stavu (invariant 1). Ve stubu MUSÍ zůstat — ne kvůli lintu,
+# ale proto, že bez něj přestane být z živého souboru poznat, na co položka čeká.
+# Zůstane zkrácené: první řádek + odkaz na plné znění v archivu.
+STATE_REQUIRED_FIELD = {"?": "verify", "!": "blocker", "Q": "questions", "D": "dispute"}
+
+
+def _field_text(block, field):
+    """Hodnota pole i s odsazeným pokračováním (víceřádková pole jsou tu běžná)."""
+    m = re.search(rf"(?m)^[ \t]*- {re.escape(field)}:[ \t]*(.*)$", block)
+    if not m:
+        return ""
+    parts = [m.group(1).strip()]
+    for line in block[m.end():].split("\n")[1:]:
+        if line.strip() and not line[:1].isspace():
+            break
+        if re.match(r"^[ \t]*- [a-z-]+:", line):
+            break
+        if line.strip():
+            parts.append(line.strip().lstrip("-").strip())
+    return " · ".join(p for p in parts if p)
+# Pole, která v živém souboru zůstávají VŽDY — bez nich by položka přestala být
+# položkou a `cz next` by ji nedokázal zařadit do pořadí práce.
+SLIM_KEEP = ("depends-on", "prio", "artifact", "owner", "since", "parent", "split-into")
+
+
+SLIM_MIN_GAIN = 200
+# Kolik musí přesun reálně ušetřit, aby měl smysl. Bez téhle podmínky slim nad už
+# zeštíhleným souborem znovu „přesune" stovku stubů, ušetří 0 B a jen do archivu
+# přisype druhou kopii téhož. Idempotence tady není kosmetika: `cz slim` se pouští
+# opakovaně a každý běh, který nic neušetří, je čisté riziko.
+
+
+def _slim_stub(it, arch):
+    """Jak bude položka vypadat v živém souboru po přesunu. Jedno místo pravdy —
+    plán i zápis musí počítat s TÝMŽ textem, jinak rozvaha lže."""
+    fname = arch[it["done"]]
+    link = f"[{fname}]({fname}#{it['id'].lower().replace('.', '')})"
+    tail = (f"  - proof: sbaleno do archivu → {link}" if it["done"]
+            else f"  - kontext: archiv → {link}")
+    req = []
+    field = STATE_REQUIRED_FIELD.get(it["state"])
+    if field:
+        val = _field_text(it["body"], field)
+        req.append(f"  - {field}: {_short(val, 160) if val else '→ viz archiv'}"
+                   + (f" … plné znění → {link}" if len(val) > 160 else ""))
+    keep_proof = [l for l in it["body"].split("\n")[1:]
+                  if not it["done"] and re.match(r"^[ \t]*- proof:", l)]
+    return "\n".join([it["head"], *it["kept"], *req, *keep_proof[:1], tail]) + "\n"
+
+
+def _slim_plan(path, text, arch):
+    """Co by se přesunulo. Vrací (plán, přeskočené s důvodem).
+
+    Stěhuje se DVOJÍ, a to rozdělení je celá pointa (CZECHLIST_FEEDBACK §4):
+
+    - **hotové** (`[x]`/`[-]`) s proofem, který odkazuje na commit → `archive-done`.
+      Commit přežije, takže sbalení nic neztrácí. Bez commit-proofu se NESBALÍ NIKDY:
+      sbalená analýza nebo měření je nenávratně pryč (mBlue R63) a totéž drží R-8.
+    - **otevřené** (`[Q]`, `[ ]`, `[!]`, `[D]`, `[?]`) s dlouhým kontextem →
+      `archive-live`, s odkazem `kontext:` zpátky. Tohle drží objem: v mBlue před R259
+      byly hotové položky už jen stuby (149 KB z 567), kdežto 42 `[Q]` a spol. vážily
+      ~378 KB. Zadání to popisuje jako „ostatní krátí na místě" — jenže krátit na místě
+      znamená mazat, a mazat se tady nesmí; proto přesun s odkazem, ne ořez."""
+    plan, skipped = [], []
+    for (id_, st, s, e, blk) in _slim_items(text):
+        lines = blk.rstrip("\n").split("\n")
+        if len(blk.encode()) < SLIM_MIN_BYTES:
+            continue
+        if st in (">", R.UMBRELLA_LINKED):
+            continue                       # deštník je rozcestník, ne obsah
+        done = st in ("x", "-")
+        if done and not _has_commit_proof(blk):
+            skipped.append((id_, "hotová, ale proof neodkazuje na commit — "
+                                 "sbalením by se důkaz ztratil"))
+            continue
+        kept = [l for l in lines[1:] if re.match(rf"^[ \t]*- (?:{'|'.join(SLIM_KEEP)}):", l)]
+        it = {"id": id_, "state": st, "done": done, "start": s, "end": e,
+              "head": lines[0], "kept": kept, "body": blk.rstrip()}
+        it["stub"] = _slim_stub(it, arch)
+        it["saved"] = len(blk.encode()) - len(it["stub"].encode())
+        if it["saved"] < SLIM_MIN_GAIN:
+            continue                       # už je to stub, nebo by přesun nic nedal
+        plan.append(it)
+    return plan, skipped
+
+
+def cmd_slim(path, a):
+    """Zeštíhlení souboru s vestavěnou verifikací. Při JAKÉMKOLI rozdílu nezapíše nic."""
+    text = R.read(path)
+    arch = {True: _archive_file(text, "done"), False: _archive_file(text, "live")}
+    plan, skipped = _slim_plan(path, text, arch)
+
+    if not plan:
+        print(f"cz slim: není co přesouvat ({len(_slim_items(text))} položek, "
+              f"{len(skipped)} přeskočeno).")
+        for id_, why in skipped[:10]:
+            print(f"    - {id_}: {why}")
+        return
+
+    new = text
+    moved = []
+    for it in sorted(plan, key=lambda x: -x["start"]):
+        # Hotová položka odkazuje proofem, otevřená kontextem — v obou případech
+        # zůstane v živém souboru řádek, ze kterého jde dohledat celý text.
+        new = new[:it["start"]] + it["stub"] + new[it["end"]:]
+        moved.append(it)
+
+    before_fp, after_fp = _fingerprint(text), _fingerprint(new)
+    diffs = [f"{k}: před {before_fp[k]} → po {after_fp[k]}"
+             for k in before_fp if before_fp[k] != after_fp[k]]
+    # Otisk řekne ŽE se něco ztratilo; tohle řekne CO. Bez toho je hláška
+    # nepoužitelná přesně ve chvíli, kdy je nejvíc potřeba.
+    for label, get in (("sekce", lambda t: [m.group(0).strip()
+                                            for m in re.finditer(r"(?m)^##\s+\S.*$", t)]),
+                       ("popisný řádek", _desc_lines),
+                       ("ID položky", lambda t: [i for (i, *_r) in _slim_items(t)])):
+        lost = [x for x in get(text) if x not in get(new)]
+        if lost:
+            diffs += [f"ztracen{'a' if label == 'sekce' else 'o'} {label}: "
+                      f"{_short(x, 90)}" for x in lost[:5]]
+            if len(lost) > 5:
+                diffs.append(f"… a dalších {len(lost) - 5} × {label}")
+    bs, as_ = _stats_fingerprint(path, text), _stats_fingerprint(path, new)
+    for k in bs:
+        if bs[k] != as_[k]:
+            diffs.append(f"cz stats {k}: před {bs[k]} → po {as_[k]}")
+    errs = R.lint(new, path)
+    if errs:
+        diffs += [f"lint: {e}" for e in errs]
+
+    saved = len(text.encode()) - len(new.encode())
+    n_done = sum(1 for it in moved if it["done"])
+    print(f"cz slim{' --dry-run' if a.dry_run else ''}: "
+          f"{len(moved)} bloků ({n_done} hotových → {arch[True]}, "
+          f"{len(moved) - n_done} otevřených → {arch[False]}), "
+          f"{_size(len(text.encode()))} → {_size(len(new.encode()))} "
+          f"(−{_size(saved)}, −{100 * saved // max(len(text.encode()), 1)} %)")
+    if skipped:
+        print(f"    přeskočeno {len(skipped)} (proof mimo git — sbalit by znamenalo ztratit):")
+        for id_, why in skipped[:5]:
+            print(f"      - {id_}: {why}")
+        if len(skipped) > 5:
+            print(f"      … a dalších {len(skipped) - 5}")
+
+    if diffs:
+        print("cz slim: NEZAPISUJI NIC — verifikace našla rozdíl:")
+        for d in diffs:
+            print(f"    ✘ {d}")
+        sys.exit(1)
+    print("    verifikace: sekce, popisné řádky, invarianty, DoD, ID i cz stats sedí ✔")
+
+    if a.dry_run:
+        print("    (--dry-run: nic nezapsáno)")
+        return
+
+    # Zápis: nejdřív archiv, teprve pak živý soubor. Kdyby to spadlo mezi tím, je lepší
+    # mít text dvakrát než nikde.
+    d = os.path.dirname(os.path.abspath(path)) or "."
+    for it in moved:
+        _archive_put(path, arch[it["done"]], it["id"], _stat_title(it["head"]), it["body"])
+    atexts = {f: R.read(os.path.join(d, f)) for f in set(arch.values())
+              if os.path.exists(os.path.join(d, f))}
+    missing = [it["id"] for it in moved
+               if it["body"].rstrip() not in atexts.get(arch[it["done"]], "")]
+    if missing:
+        print(f"cz slim: NEZAPISUJI NIC — v archivu chybí verbatim {len(missing)} bloků: "
+              f"{missing[:5]}")
+        sys.exit(1)
+    print(f"    archiv: všech {len(moved)} bloků dohledáno verbatim ✔")
+
+    R.atomic_write(path, new)
+    now_kb = -(-len(new.encode()) // 1024)
+    cur = max_kb_of(new)
+    if cur is not None and now_kb < cur:
+        R.atomic_write(path, set_meta(R.read(path), "max-kb", max(R.FILE_MAX_KB_DEFAULT, now_kb)))
+        print(f"    ráčna: max-kb {cur} → {max(R.FILE_MAX_KB_DEFAULT, now_kb)} KB")
+    print(f"cz: OK (slim — {len(moved)} bloků do "
+          f"{' + '.join(sorted(set(arch[it['done']] for it in moved)))})")
 
 
 # --------- log: čtení posledních kol / append řádku bez křehkých kotev ---------
@@ -1050,19 +1894,48 @@ def _log_section_lines(text):
     return [l for l in body.splitlines() if l.strip().startswith("- ")]
 
 
+def _round_of(line):
+    """Číslo kola z log řádku („- R258 · …"). None, když ho řádek nenese."""
+    m = re.match(r"\s*-\s*R(\d+)\b", line)
+    return int(m.group(1)) if m else None
+
+
 def cmd_log(path, a):
     """--tail N: posledních N řádků Logu (in-file ## Log, jinak sidecar .log).
-    S textem: append řádku na konec ## Log — strukturní operace místo ručního
-    editu, žádné kotvení na dvojznačný řetězec „## Log" v próze."""
+    --since-round N: jen kola od N výš.
+    S textem: append řádku na konec ## Log (bez sekce do sidecar .log) —
+    strukturní operace místo ručního editu, žádné kotvení na dvojznačný
+    řetězec „## Log" v próze.
+
+    Řádek má TVRDÝ STROP (`--max-chars`, ## Meta `max-log-chars`, jinak 200).
+    Delší se odmítne a nic se nezapíše — ne proto, že by ten text byl zbytečný,
+    ale protože patří do commit message kola, kde už stejně je a kde ho git
+    indexuje. Log čte prakticky jen audit dalšího kola, kterému stačí poslední
+    tři řádky; v mBlue ty tři vážily 6,9 KB a platilo je každé kolo (R-4)."""
     text = R.read(path)
     if a.line:
-        if not re.search(r"(?m)^##\s+Log\s*$", text):
-            die(f"## Log v souboru není — log tohoto projektu píše runner do sidecar "
-                f"{os.path.basename(R.log_path_for(path))}")
         line = a.line if a.line.lstrip().startswith("-") else f"- {a.line}"
+        cap = limit_for(text, getattr(a, "max_chars", None),
+                        "max-log-chars", R.LOG_LINE_MAX_CHARS)
+        if len(line) > cap:
+            die(f"log řádek má {len(line)} znaků, strop je {cap} — NEZAPSÁNO.\n"
+                f"    Log je rejstřík kol, ne zápisník: čte ho audit dalšího kola, "
+                f"kterému stačí poslední tři řádky.\n"
+                f"    Podrobnosti patří do commit message toho kola — tam už stejně "
+                f"jsou a git je indexuje.\n"
+                f"    Zkrať na {cap} znaků, nebo vědomě přebij: --max-chars N "
+                f"(trvale: `- max-log-chars: N` v ## Meta).\n"
+                f"    Prvních {cap} znaků, ať to nemusíš psát znovu:\n"
+                f"    {line[:cap]}")
+        if not re.search(r"(?m)^##\s+Log\s*$", text):
+            # Projekt se sidecar logem (## Log migrován ven) — append tamtéž,
+            # kam píše runner (R.append_log), stejným formátem „- …" řádku.
+            with open(R.log_path_for(path), "a", encoding="utf-8") as f:
+                f.write(line + "\n")
+            print(f"cz: OK (log append → {os.path.basename(R.log_path_for(path))})")
+            return
         commit(path, append_to_section(text, "Log", line), "log append")
         return
-    n = a.tail or 10
     lines = _log_section_lines(text)
     src = "## Log"
     if not lines:
@@ -1071,16 +1944,32 @@ def cmd_log(path, a):
     if not lines:
         print("cz: žádné log řádky (## Log v souboru není a sidecar je prázdný)")
         return
+    since = getattr(a, "since_round", None)
+    if since is not None:
+        total = len(lines)
+        # Řádky bez čísla kola (`- sync · …`) do výběru „od kola N" nepatří.
+        lines = [l for l in lines if (_round_of(l) or -1) >= since]
+        if not lines:
+            print(f"cz: v logu není žádné kolo od R{since} výš ({total} řádků celkem)")
+            return
+        print(f"cz log — {len(lines)} řádků od R{since} výš (z {total}, {src}):")
+        for l in lines:
+            print(l)
+        return
+    n = a.tail or 10
     print(f"cz log — posledních {min(n, len(lines))} z {len(lines)} řádků ({src}):")
     for l in lines[-n:]:
         print(l)
 
 
 # --------- last: poslední uzavřená položka s důkazem (audit na začátku kola) ---------
-def cmd_last(path, a):
-    """Poslední uzavřená ([x]/[?]) položka + její proof/verify. Kolo začíná auditem
-    předchůdce — tohle ho servíruje jedním příkazem místo lovení v Logu."""
-    text = R.read(path)
+def last_closed(path, text=None):
+    """Poslední uzavřená ([x]/[?]) položka — `(id, stav, log řádek, blok)` nebo None.
+
+    Sdílí ji `cz last` i audit předchůdce v kolovém balíčku (R-1), ať obojí ukazuje
+    na TÉHOŽ předchůdce. Přednost má pořadí v Logu (co se dělo naposled), teprve
+    když v něm nikdo není, bere se poslední uzavřená v pořadí souboru."""
+    text = R.read(path) if text is None else text
     state_by = {i: s for (s, i, _n, _b) in _stat_blocks(text)}
     lines = _log_section_lines(text) or \
         [l for l in R.read_log(path).splitlines() if l.strip().startswith("- ")]
@@ -1091,18 +1980,28 @@ def cmd_last(path, a):
             span = item_block_span(text, i)
             if not span:
                 continue          # ID žije v subchecklistu — hledej dalšího kandidáta
-            print(f"cz last — poslední uzavřená: {i} [{state_by[i]}]")
-            print(f"  log: {_short(line.strip(), 160)}")
-            print(text[span[0]:span[1]].rstrip())
-            return
+            return i, state_by[i], line.strip(), text[span[0]:span[1]].rstrip()
     closed = [(s, i) for (s, i, _n, _b) in _stat_blocks(text) if s in ("x", "?")]
     if not closed:
-        print("cz: žádná uzavřená položka ([x]/[?]) — není co auditovat")
-        return
+        return None
     s, i = closed[-1]
     span = item_block_span(text, i)
-    print(f"cz last — poslední uzavřená: {i} [{s}] (bez Logu — poslední v pořadí souboru)")
-    print(text[span[0]:span[1]].rstrip())
+    return i, s, None, text[span[0]:span[1]].rstrip() if span else ""
+
+
+def cmd_last(path, a):
+    """Poslední uzavřená ([x]/[?]) položka + její proof/verify. Kolo začíná auditem
+    předchůdce — tohle ho servíruje jedním příkazem místo lovení v Logu."""
+    found = last_closed(path)
+    if not found:
+        print("cz: žádná uzavřená položka ([x]/[?]) — není co auditovat")
+        return
+    i, s, line, block = found
+    suffix = "" if line else " (bez Logu — poslední v pořadí souboru)"
+    print(f"cz last — poslední uzavřená: {i} [{s}]{suffix}")
+    if line:
+        print(f"  log: {_short(line, 160)}")
+    print(block)
 
 
 # --------- update: aktualizuj NÁSTROJ czechlist (cz + runner.py) z upstreamu ---------
@@ -1216,7 +2115,16 @@ def main():
     s.add_argument("--since", metavar="REF",
                    help="ověř i jako KOLO proti podobě v git ref (např. HEAD~1): "
                         "round +1, neměnná ID, append-only deník, nevisící zámek")
-    sub.add_parser("next")
+    s = sub.add_parser("next", help="položka na řadě / --packet: celý vstup pro jedno kolo")
+    s.add_argument("--packet", action="store_true",
+                   help="soběstačný balíček pro jedno kolo (kolo pak neotvírá CHECKLIST.md)")
+    s.add_argument("--batch", metavar="ID,ID,…",
+                   help="dávkové kolo: balíček pro výslovný seznam ID (implikuje --packet)")
+    s.add_argument("--out", metavar="FILE", help="zapiš balíček do souboru místo na stdout")
+    s.add_argument("--json", action="store_true", help="strojová podoba balíčku")
+    s.add_argument("--max-kb", type=int, metavar="N",
+                   help=f"strop velikosti balíčku (výchozí {PACKET_MAX_KB}, "
+                        f"nebo `max-packet-kb` v ## Meta)")
     s = sub.add_parser("add"); s.add_argument("name"); s.add_argument("-s", "--section", required=True)
     s.add_argument("--why"); s.add_argument("--dep")
     s.add_argument("--force", action="store_true",
@@ -1238,6 +2146,11 @@ def main():
     s.add_argument("--round", help="cíl zámku, např. R11 (výchozí: round+1)")
     s = sub.add_parser("sync", aliases=["init"]); s.add_argument("--name")
     s.add_argument("--lang", default="cs"); s.add_argument("--force", action="store_true")
+    s.add_argument("--arm-size", action="store_true",
+                   help="natáhni velikostní ráčnu: nastaví `max-kb` v ## Meta na dnešek "
+                        "(nebo 60 KB, co je víc); dál se hodnota sama nikdy nezvýší")
+    s.add_argument("--max-kb", type=int, metavar="N",
+                   help="s --arm-size: konkrétní hodnota stropu místo dopočítané")
     sub.add_parser("doctor")
     s = sub.add_parser("stats", help="stav checklistu + co hoří na call (read-only)")
     s.add_argument("--json", action="store_true",
@@ -1245,7 +2158,14 @@ def main():
     s = sub.add_parser("log", help="posledních N řádků Logu / append řádku bez ručních kotev")
     s.add_argument("line", nargs="?", help="řádek k appendu na konec ## Log (bez něj: čtení)")
     s.add_argument("--tail", type=int, metavar="N", help="vypiš posledních N řádků (výchozí 10)")
+    s.add_argument("--since-round", type=int, metavar="N", help="jen kola od R<N> výš")
+    s.add_argument("--max-chars", type=int, metavar="N",
+                   help=f"strop délky zapisovaného řádku (výchozí {R.LOG_LINE_MAX_CHARS}, "
+                        f"nebo `max-log-chars` v ## Meta)")
     sub.add_parser("last", help="poslední uzavřená položka ([x]/[?]) s proof/verify")
+    s = sub.add_parser("slim", help="zeštíhli soubor: hotové bloky s commit-proofem do archivu")
+    s.add_argument("--dry-run", action="store_true",
+                   help="vypiš rozvahu a NEZAPISUJ (doporučeno napoprvé)")
     s = sub.add_parser("update")
     s.add_argument("--repo", help=f"upstream owner/repo (výchozí {CZ_REPO})")
     s.add_argument("--ref", help="přišpendli konkrétní tag/větev/commit (přeskočí porovnání verzí)")
@@ -1259,7 +2179,7 @@ def main():
      "block": cmd_block, "ask": cmd_ask, "dispute": cmd_dispute, "split": cmd_split,
      "report": cmd_report, "resolve": cmd_resolve, "diary": cmd_diary,
      "lock": cmd_lock, "sync": cmd_sync, "init": cmd_sync, "doctor": cmd_doctor,
-     "stats": cmd_stats, "log": cmd_log, "last": cmd_last,
+     "stats": cmd_stats, "log": cmd_log, "last": cmd_last, "slim": cmd_slim,
      "update": cmd_update}[a.cmd](a.file, a)
 
 
