@@ -316,5 +316,56 @@ class TestAddHonoursTheGuard(unittest.TestCase):
             self.assertEqual(s.cz("add", "x", "-s", "Fronta").returncode, 0)
 
 
+class TestRatchetLeavesHeadroom(unittest.TestCase):
+    """REGRESE (nález mBlue, 31. 7.): ráčna se dala utáhnout na nulu volna JEDNÍM
+    legitimním sledem příkazů — `cz slim` → `cz sync --arm-size` → `cz slim`.
+    Referenční nasazení tak dojelo na 38 B volna a `cz add` byl zablokovaný ÚPLNĚ,
+    tedy krok 6 kola („přidej nové položky, které z práce vyplynuly") nešel provést.
+
+    Nejhorší je, že selhání je TICHÉ: kolo přestane zakládat nálezy a nikdo si toho
+    nemusí několik kol všimnout. Ráčna má růst škrtit, ne zavírat dveře."""
+
+    def _cap(self, s):
+        import re
+        m = re.search(r"(?m)^- max-kb: (\d+)", s.read())
+        return int(m.group(1)) if m else None
+
+    def test_arm_leaves_room_for_ordinary_writes(self):
+        with Sandbox(padded(200)) as s:
+            s.cz("sync", "--arm-size")
+            free = self._cap(s) * 1024 - s.size()
+            self.assertGreaterEqual(free, 8 * 1024, "rezerva musí stačit na běžný provoz")
+
+    def test_add_works_right_after_arming(self):
+        with Sandbox(padded(200)) as s:
+            s.cz("sync", "--arm-size")
+            r = s.cz("add", "nález z kola", "-s", "Fronta")
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def test_headroom_scales_with_file_size(self):
+        """5 % u velkého souboru je víc než pevných 8 KB."""
+        with Sandbox(padded(400)) as s:
+            s.cz("sync", "--arm-size")
+            self.assertGreaterEqual(self._cap(s) * 1024 - s.size(), 400 * 1024 * 5 // 100)
+
+    def test_the_exact_sequence_that_broke_them(self):
+        """slim → arm-size → slim nesmí skončit bez volna."""
+        with Sandbox(padded(200)) as s:
+            s.cz("slim")
+            s.cz("sync", "--arm-size")
+            s.cz("slim")
+            free = self._cap(s) * 1024 - s.size()
+            self.assertGreaterEqual(free, 8 * 1024, f"po sledu zbylo jen {free} B")
+            self.assertEqual(s.cz("add", "nález", "-s", "Fronta").returncode, 0)
+
+    def test_ratchet_still_only_goes_down(self):
+        with Sandbox(padded(5, "- max-kb: 20\n")) as s:
+            self.assertNotEqual(s.cz("sync", "--arm-size", "--max-kb", "500").returncode, 0)
+
+    def test_headroom_is_reported(self):
+        with Sandbox(padded(200)) as s:
+            self.assertIn("rezerva", s.cz("sync", "--arm-size").stdout)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

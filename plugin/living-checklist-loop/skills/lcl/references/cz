@@ -349,7 +349,18 @@ def cmd_next(path, a):
 # NENÍ: ostatní položky, archiv jako celek, historie logu, sekce, kterých se položka
 # netýká — a taky round prompt a AGENTS.md, které kolo čte dál (balíček nahrazuje
 # CHECKLIST.md, ne prompt).
-PACKET_MAX_KB = 20
+# Výchozí strop balíčku. Bylo 20; zvednuto na 32 po měření na ostrých datech (127
+# otevřených položek referenčního nasazení):
+#
+#   strop    medián   p90      max      zkráceno   z toho audit/kontext
+#   20 KB    7 943    14 784   20 089   3/127      3/127   ← všechny řezy nosné
+#   32 KB    8 026    15 560   31 872   0/127      0/127
+#
+# Medián se zvednutím NEZMĚNÍ (+83 B) — typické kolo nezaplatí nic. Změní se jen chvost,
+# a právě tam strop 20 řezal to jediné, co řezat nemá: blok předchůdce (krok 2, ze kterého
+# vzešlo 84 REOPEN za 260 kol) a rozřešený kontext položky (krok 4). Nad 32 KB už balíček
+# neroste — víc není co dodat. Šetřit 3k tokenů na auditu je šetření na nejhorším místě.
+PACKET_MAX_KB = 32
 # Dávkové kolo (5–10 souvisejících položek) nemá jak se vejít do stropu psaného pro
 # JEDNU položku: „položku verbatim" balíček vynechat nesmí, a sedm bloků z mBlue váží
 # 23 KB samo o sobě. Strop proto škáluje: první položka za plný, každá další za tenhle
@@ -1419,9 +1430,10 @@ def _arm_ratchet(path, a):
     víc) — existující projekt tím dostane tvrdý strop proti DALŠÍMU růstu, aniž by mu
     v0.9.0 den po nasazení zčervenal check. Nahoru se hodnota sama nikdy nepohne."""
     text = R.read(path)
-    now_kb = -(-len(text.encode()) // 1024)          # zaokrouhli nahoru
+    nbytes = len(text.encode())
+    now_kb = -(-nbytes // 1024)                      # zaokrouhli nahoru
     cur = max_kb_of(text)
-    want = a.max_kb if a.max_kb is not None else max(R.FILE_MAX_KB_DEFAULT, now_kb)
+    want = a.max_kb if a.max_kb is not None else R.ratchet_kb(nbytes)
     if cur is not None and want > cur and not a.force:
         die(f"ráčna jde jen dolů: dnešní max-kb je {cur}, chceš {want}. "
             f"Zvýšit se dá jen vědomě: --force")
@@ -1429,8 +1441,11 @@ def _arm_ratchet(path, a):
     head = "nastaveno" if cur is None else f"změněno z {cur}"
     print(f"cz: max-kb {head} na {want} KB (soubor má dnes {now_kb} KB).")
     if want >= now_kb:
+        free = want * 1024 - nbytes
         print(f"    Soubor teď smí být max {want} KB. Zápis, který ho nad stropem ještě "
               f"zvětší, cz odmítne; zmenšující projde vždycky.")
+        print(f"    Provozní rezerva: {free} B (≈ {free // 200} zápisů `cz add`) — "
+              f"ráčna má růst škrtit, ne zavřít dveře.")
     else:
         print(f"    ⚠ Soubor je nad stropem — `cz check` bude červený, dokud ho "
               f"nezeštíhlíš (`cz slim`).")
@@ -2064,11 +2079,14 @@ def cmd_slim(path, a):
     print(f"    archiv: všech {len(moved)} bloků dohledáno verbatim ✔")
 
     R.atomic_write(path, new)
-    now_kb = -(-len(new.encode()) // 1024)
-    cur = max_kb_of(new)
-    if cur is not None and now_kb < cur:
-        R.atomic_write(path, set_meta(R.read(path), "max-kb", max(R.FILE_MAX_KB_DEFAULT, now_kb)))
-        print(f"    ráčna: max-kb {cur} → {max(R.FILE_MAX_KB_DEFAULT, now_kb)} KB")
+    # Ráčna se sráží na TÝŽ vzorec jako `--arm-size`, i s provozní rezervou. Kdyby slim
+    # utahoval na dnešek, sled `slim` → `arm-size` → `slim` skončí na nule volna a kolo
+    # tiše ztratí schopnost zakládat položky (referenční nasazení: 38 B volna).
+    cur, want = max_kb_of(new), R.ratchet_kb(len(new.encode()))
+    if cur is not None and want < cur:
+        R.atomic_write(path, set_meta(R.read(path), "max-kb", want))
+        free = want * 1024 - len(new.encode())
+        print(f"    ráčna: max-kb {cur} → {want} KB (volno {free} B)")
     print(f"cz: OK (slim — {len(moved)} bloků do "
           f"{' + '.join(sorted(set(arch[it['done']] for it in moved)))})")
 

@@ -388,5 +388,31 @@ class TestDegradesGracefully(unittest.TestCase):
             self.assertEqual(s.cz("next", "--packet").returncode, 0)
 
 
+class TestDefaultCapDoesNotCutTheAudit(unittest.TestCase):
+    """Výchozí strop byl 20 KB; měření na 127 otevřených položkách ostrého nasazení
+    ukázalo, že při něm 3 balíčky přetečou — a VŠECHNY tři řezy jdou do bloku
+    předchůdce nebo rozřešeného kontextu, tedy do vstupu pro krok 2 a krok 4.
+    Medián se zvednutím na 32 KB nezmění (+83 B), takže typické kolo neplatí nic."""
+
+    def test_default_is_32(self):
+        import importlib.machinery, importlib.util
+        loader = importlib.machinery.SourceFileLoader("czpk", CZ)
+        spec = importlib.util.spec_from_loader("czpk", loader)
+        m = importlib.util.module_from_spec(spec)
+        sys.modules["czpk"] = m
+        sys.argv = ["cz"]
+        loader.exec_module(m)
+        self.assertEqual(m.PACKET_MAX_KB, 32)
+
+    def test_big_item_keeps_its_audit_under_the_default(self):
+        big = ARCHIV.replace("Dlouhý kontext, který v živém souboru nemá co dělat.",
+                             "\n".join(f"kontextový řádek {i}" for i in range(600)))
+        with Sandbox(archiv=big) as s:
+            out = s.packet()
+            self.assertIn("Audit předchůdce", out)
+            self.assertIn("a1b2c3d4e5f", out, "proof předchůdce se nesmí uříznout")
+            self.assertNotIn("ZKRÁCENO", out, "při výchozím stropu se řezat nemá")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

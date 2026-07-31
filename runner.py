@@ -29,7 +29,7 @@ import tempfile
 
 # Verze nástroje czechlist (runner + cz). Jediný zdroj pravdy pro `cz update`,
 # které podle ní pozná, jestli je v upstreamu novější vydání. Drž v souladu s git tagem vX.Y.Z.
-__version__ = "0.9.2"
+__version__ = "0.9.3"
 
 STALE_LOCK_MINUTES = 30
 # Jediný zdroj pravdy pro tvar ID položky: rodič `T-135`, dítě `T-135.1`, vnouče
@@ -754,6 +754,24 @@ LOG_LINE_MAX_CHARS = 200
 
 
 FILE_MAX_KB_DEFAULT = 60          # nové projekty ze šablony; existující si nastaví ráčnu
+
+# PROVOZNÍ REZERVA RÁČNY. Bez ní se dá skončit na nule volna jedním legitimním sledem
+# příkazů: `cz slim` → `cz sync --arm-size` → `cz slim`. Referenční nasazení tak dojelo
+# na 38 B volna a `cz add` byl zablokovaný ÚPLNĚ — tedy krok 6 kola („přidej nové
+# položky, které z práce vyplynuly") nešel provést.
+#
+# Nejhorší na tom je, že selhání je TICHÉ: kolo prostě přestane zakládat nálezy a nikdo
+# si toho nemusí několik kol všimnout. Ráčna má růst škrtit, ne zavírat dveře — proto
+# strop nesedne na dnešek, ale nechá pod sebou místo na běžný provoz. Nahoru se sama
+# pořád nepohne a `cz slim` ji dál sráží.
+RATCHET_HEADROOM_BYTES = 8 * 1024
+RATCHET_HEADROOM_PCT = 5
+
+
+def ratchet_kb(nbytes: int) -> int:
+    """Na kolik nastavit `max-kb` pro soubor o `nbytes` — včetně provozní rezervy."""
+    headroom = max(RATCHET_HEADROOM_BYTES, nbytes * RATCHET_HEADROOM_PCT // 100)
+    return max(FILE_MAX_KB_DEFAULT, -(-(nbytes + headroom) // 1024))
 
 
 def file_size_errors(text: str, max_kb: int | None,
