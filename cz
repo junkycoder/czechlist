@@ -98,6 +98,24 @@ def meta_get(text, key, default=None):
     return m.group(1).strip() if m else default
 
 
+def meta_int(text, key, default):
+    """Číselné nastavení z ## Meta (`- key: 60`), s fallbackem. Neplatná hodnota =
+    fallback, ne pád: konfigurace nesmí shodit příkaz, který s ní jen počítá."""
+    raw = meta_get(text, key)
+    if raw is None:
+        return default
+    m = re.match(r"\s*(\d+)", str(raw))
+    return int(m.group(1)) if m else default
+
+
+def limit_for(text, flag_value, meta_key, default):
+    """Přepínač > ## Meta > vestavěný default. Výslovné je vždycky silnější než
+    nastavené a nastavené než zabudované."""
+    if flag_value is not None:
+        return int(flag_value)
+    return meta_int(text, meta_key, default)
+
+
 def bump_next_id(text):
     cur = meta_get(text, "next-id", "T-001")
     n = int(re.sub(r"\D", "", cur) or "1")
@@ -1079,14 +1097,39 @@ def _log_section_lines(text):
     return [l for l in body.splitlines() if l.strip().startswith("- ")]
 
 
+def _round_of(line):
+    """Číslo kola z log řádku („- R258 · …"). None, když ho řádek nenese."""
+    m = re.match(r"\s*-\s*R(\d+)\b", line)
+    return int(m.group(1)) if m else None
+
+
 def cmd_log(path, a):
     """--tail N: posledních N řádků Logu (in-file ## Log, jinak sidecar .log).
+    --since-round N: jen kola od N výš.
     S textem: append řádku na konec ## Log (bez sekce do sidecar .log) —
     strukturní operace místo ručního editu, žádné kotvení na dvojznačný
-    řetězec „## Log" v próze."""
+    řetězec „## Log" v próze.
+
+    Řádek má TVRDÝ STROP (`--max-chars`, ## Meta `max-log-chars`, jinak 200).
+    Delší se odmítne a nic se nezapíše — ne proto, že by ten text byl zbytečný,
+    ale protože patří do commit message kola, kde už stejně je a kde ho git
+    indexuje. Log čte prakticky jen audit dalšího kola, kterému stačí poslední
+    tři řádky; v mBlue ty tři vážily 6,9 KB a platilo je každé kolo (R-4)."""
     text = R.read(path)
     if a.line:
         line = a.line if a.line.lstrip().startswith("-") else f"- {a.line}"
+        cap = limit_for(text, getattr(a, "max_chars", None),
+                        "max-log-chars", R.LOG_LINE_MAX_CHARS)
+        if len(line) > cap:
+            die(f"log řádek má {len(line)} znaků, strop je {cap} — NEZAPSÁNO.\n"
+                f"    Log je rejstřík kol, ne zápisník: čte ho audit dalšího kola, "
+                f"kterému stačí poslední tři řádky.\n"
+                f"    Podrobnosti patří do commit message toho kola — tam už stejně "
+                f"jsou a git je indexuje.\n"
+                f"    Zkrať na {cap} znaků, nebo vědomě přebij: --max-chars N "
+                f"(trvale: `- max-log-chars: N` v ## Meta).\n"
+                f"    Prvních {cap} znaků, ať to nemusíš psát znovu:\n"
+                f"    {line[:cap]}")
         if not re.search(r"(?m)^##\s+Log\s*$", text):
             # Projekt se sidecar logem (## Log migrován ven) — append tamtéž,
             # kam píše runner (R.append_log), stejným formátem „- …" řádku.
@@ -1096,7 +1139,6 @@ def cmd_log(path, a):
             return
         commit(path, append_to_section(text, "Log", line), "log append")
         return
-    n = a.tail or 10
     lines = _log_section_lines(text)
     src = "## Log"
     if not lines:
@@ -1105,6 +1147,19 @@ def cmd_log(path, a):
     if not lines:
         print("cz: žádné log řádky (## Log v souboru není a sidecar je prázdný)")
         return
+    since = getattr(a, "since_round", None)
+    if since is not None:
+        total = len(lines)
+        # Řádky bez čísla kola (`- sync · …`) do výběru „od kola N" nepatří.
+        lines = [l for l in lines if (_round_of(l) or -1) >= since]
+        if not lines:
+            print(f"cz: v logu není žádné kolo od R{since} výš ({total} řádků celkem)")
+            return
+        print(f"cz log — {len(lines)} řádků od R{since} výš (z {total}, {src}):")
+        for l in lines:
+            print(l)
+        return
+    n = a.tail or 10
     print(f"cz log — posledních {min(n, len(lines))} z {len(lines)} řádků ({src}):")
     for l in lines[-n:]:
         print(l)
@@ -1279,6 +1334,10 @@ def main():
     s = sub.add_parser("log", help="posledních N řádků Logu / append řádku bez ručních kotev")
     s.add_argument("line", nargs="?", help="řádek k appendu na konec ## Log (bez něj: čtení)")
     s.add_argument("--tail", type=int, metavar="N", help="vypiš posledních N řádků (výchozí 10)")
+    s.add_argument("--since-round", type=int, metavar="N", help="jen kola od R<N> výš")
+    s.add_argument("--max-chars", type=int, metavar="N",
+                   help=f"strop délky zapisovaného řádku (výchozí {R.LOG_LINE_MAX_CHARS}, "
+                        f"nebo `max-log-chars` v ## Meta)")
     sub.add_parser("last", help="poslední uzavřená položka ([x]/[?]) s proof/verify")
     s = sub.add_parser("update")
     s.add_argument("--repo", help=f"upstream owner/repo (výchozí {CZ_REPO})")

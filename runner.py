@@ -744,6 +744,14 @@ def lint(text: str, path: str | None = None) -> list[str]:
 FILE_WARN_BYTES = 256 * 1024      # nad tímhle soubor nejde načíst nástroji s limitem
 LOG_LINE_WARN_BYTES = 1024        # „terse" = 1 KRÁTKÝ řádek/kolo
 
+# Tvrdý strop na JEDEN řádek logu (R-4). Měřeno v mBlue 31. 7. 2026: 390 řádků / 340 KB,
+# medián 380 znaků, nejdelší 9 628 — při pravidle „jeden řádek na kolo". Ani jeden z nich
+# nenapsal runner (`append_log` má strukturovaný krátký tvar); všechny píše `cz log` nebo
+# ruka. Čte to prakticky jen audit dalšího kola, kterému stačí poslední tři řádky — a
+# právě ty tři jsou dnes 6,9 KB, tedy víc než půlka celého kolového balíčku (R-1).
+# Detail patří do commit message kola: tam už stejně je a git ho indexuje.
+LOG_LINE_MAX_CHARS = 200
+
 
 def _hygiene_warnings(text: str) -> list[str]:
     """Soubor dusící sám sebe: velikost a kilobajtové řádky ## Log. Varovat průběžně —
