@@ -138,6 +138,7 @@ python3 cz next --batch T-337,T-338,T-339       # dávkové kolo, invarianty jed
 #      Nesahá na CHECKLIST.md, nebere next-id, nekouká na zámek. Hlavní session
 #      pak mezi koly vybrané záznamy převede na položky; nic se nemaže.
 python3 cz inbox "klient chce jinou fakturaci"
+python3 cz inbox "…" --as "Dan"      # globální přepínače jdou i ZA podpříkazem
 python3 cz inbox --list
 python3 cz inbox drain                                  # co je ve frontě
 python3 cz inbox drain --take 1,3 -s "Sekce A"          # převeď vybrané

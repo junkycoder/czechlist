@@ -265,5 +265,45 @@ class TestArgumentShape(unittest.TestCase):
             self.assertEqual(s.read("INBOX.md"), "")
 
 
+class TestGlobalFlagsWorkAfterTheSubcommand(unittest.TestCase):
+    """`cz inbox "text" --as "Dan"` je první věc, kterou vlastník napíše — a argparse
+    na ni odpovídal „unrecognized arguments" bez rady, kam ten přepínač patří.
+    Nutit lidi pamatovat si pořadí přepínačů je přesně ta režie, kterou má inbox
+    odstraňovat, takže se to opravilo místo zdokumentování."""
+
+    def test_as_after_the_subcommand(self):
+        with Sandbox() as s:
+            r = s.cz("inbox", "klient volal", "--as", "Dan", author="jiny")
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertIn("· Dan ·", s.read("INBOX.md"))
+
+    def test_as_before_the_subcommand_still_works(self):
+        with Sandbox() as s:
+            r = s.cz("--as", "Premek", "inbox", "něco", author="jiny")
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertIn("· Premek ·", s.read("INBOX.md"))
+
+    def test_global_value_is_not_clobbered_when_subcommand_omits_it(self):
+        """Klasická past argparse: podpříkaz s nezadaným --as by bez SUPPRESS
+        přepsal globálně zadanou hodnotu na None."""
+        with Sandbox() as s:
+            s.cz("--as", "Globalni", "inbox", "něco", author="jiny")
+            self.assertIn("· Globalni ·", s.read("INBOX.md"))
+
+    def test_file_flag_after_the_subcommand(self):
+        with Sandbox() as s:
+            r = subprocess.run([sys.executable, CZ, "inbox", "něco", "-f", s.path],
+                               capture_output=True, text=True, cwd=s.root,
+                               env=dict(os.environ, CZ_AUTHOR="dan"))
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def test_aliased_subcommands_did_not_break(self):
+        """`sync` a `init` jsou TÝŽ parser — naivní průchod by spadl na
+        „conflicting option string" a shodil by celé cz."""
+        with Sandbox() as s:
+            self.assertEqual(s.cz("check").returncode, 0)
+            self.assertEqual(s.cz("stats").returncode, 0)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

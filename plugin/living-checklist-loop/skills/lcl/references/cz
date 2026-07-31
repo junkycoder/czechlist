@@ -2389,6 +2389,21 @@ def main():
     s.add_argument("--check", action="store_true", help="jen zjisti, co by se stáhlo; nic nezapiš")
     s.add_argument("--force", action="store_true", help="přepiš i když nemáš starší verzi")
 
+    # Globální přepínače přijmi i ZA podpříkazem. `cz inbox "text" --as "Dan"` je
+    # první věc, kterou vlastník napíše — a argparse na ni odpovídá „unrecognized
+    # arguments" bez rady, kam ten přepínač patří. Nutit lidi pamatovat si pořadí
+    # přepínačů je přesně ta režie, kterou má `cz inbox` odstraňovat.
+    # SUPPRESS je tu podstatný: bez něj by podpříkaz s nezadaným `--as` přepsal
+    # hodnotu zadanou globálně na None.
+    # Pozor na aliasy (`sync`/`init` jsou TÝŽ parser) — jinak argparse spadne na
+    # „conflicting option string". Proto se prochází podle identity, ne podle jmen.
+    for _sp in {id(x): x for x in sub.choices.values()}.values():
+        for _flags, _kw in ((("--as",), {"dest": "as_"}), (("-f", "--file"), {})):
+            if _flags[0] in _sp._option_string_actions:
+                continue
+            _sp.add_argument(*_flags, default=argparse.SUPPRESS, **_kw,
+                             help="jde uvést i před podpříkazem")
+
     a = p.parse_args()
     if a.cmd not in ("sync", "init", "doctor", "update", "inbox") and not os.path.exists(a.file):
         die(f"soubor {a.file} neexistuje (jsi ve složce projektu? použij -f, nebo `cz sync`)")
