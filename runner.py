@@ -753,6 +753,44 @@ LOG_LINE_WARN_BYTES = 1024        # „terse" = 1 KRÁTKÝ řádek/kolo
 LOG_LINE_MAX_CHARS = 200
 
 
+FILE_MAX_KB_DEFAULT = 60          # nové projekty ze šablony; existující si nastaví ráčnu
+
+
+def file_size_errors(text: str, max_kb: int | None,
+                     before: str | None = None) -> list[str]:
+    """E-FILE-SIZE (R-2). `max_kb=None` → strop není nastavený, nic se nehlásí.
+
+    Dvojí režim, a ten rozdíl je celá pointa:
+
+    - **statická kontrola** (`before=None`, tj. `cz check`) — soubor nad stropem je CHYBA
+      a check končí nenulově. Přesně to zadání chce: `W-FILE-SIZE` svítilo v mBlue
+      56 kol po sobě a `cz check` u něj končil exit 0, takže nikoho nezastavilo.
+
+    - **kontrola ZÁPISU** (`before` = dnešní podoba souboru) — hlídá se PŘÍRŮSTEK, ne
+      absolutní velikost. Zápis, který soubor nad stropem ještě zvětší, se odmítne;
+      zápis, který ho zmenší nebo nechá stejný, projde VŽDYCKY.
+
+    Kdyby se i u zápisu hlídala absolutní velikost, nástroj by si zabetonoval vlastní
+    únikovou cestu: mBlue má dnes 261 KB, takže by přestalo fungovat `cz done`, `cz ask`,
+    `cz add` — a hlavně `cz slim`, tedy jediný příkaz, který tu velikost umí srazit.
+    Takhle se pila zastaví hned (soubor nad stropem už nesmí růst) a cesta ven zůstane
+    průchozí."""
+    if not max_kb:
+        return []
+    n = len(text.encode("utf-8"))
+    if n <= max_kb * 1024:
+        return []
+    if before is not None and n <= len(before.encode("utf-8")):
+        return []
+    over = f"soubor má {n // 1024} KB (> {max_kb} KB, `max-kb` v ## Meta)"
+    if before is None:
+        return [f"E-FILE-SIZE: {over} — čtecí nástroje ho nenačtou celý; "
+                f"zeštíhli ho (`cz slim`), nebo velké úkoly rozpadni do [>↑]"]
+    return [f"E-FILE-SIZE: {over} a tenhle zápis by ho ještě zvětšil "
+            f"(+{n - len(before.encode('utf-8'))} B) — zmenšující zápis projde vždycky, "
+            f"rostoucí až po `cz slim`"]
+
+
 def _hygiene_warnings(text: str) -> list[str]:
     """Soubor dusící sám sebe: velikost a kilobajtové řádky ## Log. Varovat průběžně —
     řez (Log/Archiv ven, velké úkoly do [>↑]) je levný teď, drahý po roce (viz R63)."""
