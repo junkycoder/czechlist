@@ -1,6 +1,6 @@
 {
   "name": "living-checklist-loop",
-  "version": "0.9.4",
+  "version": "0.10.0",
   "description": "Řídí vývoj softwaru i návrh hardwaru přes jeden rostoucí markdownový checklist. Agenti se střídají ve smyčce: každé kolo zkontroluje předchozí práci, splní první nehotový úkol a doloží ho důkazem. Podporuje důkazy, dozrávající invarianty, otázky a spory k zadání i fail-fast ukončení.",
   "author": {
     "name": "Fakan"

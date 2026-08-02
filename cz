@@ -15,6 +15,7 @@ Příklady:
   cz stats --json                # totéž strojově (pro orchestrátor)
   cz log --tail 10               # posledních 10 kol bez čtení celého souboru
   cz last                        # poslední uzavřená položka s proof/verify (audit kola)
+  cz show T-314                  # vše, co nástroj o položce ví (aliasy: about, info)
   cz update                      # aktualizuj nástroj czechlist na novější verzi z upstreamu
   cz update --check              # jen zjisti, jestli je novější (nic nezapíše)
   cz check
@@ -2213,6 +2214,318 @@ def cmd_last(path, a):
     print(block)
 
 
+# --------- show: všechno, co nástroj o JEDNÉ položce ví (read-only) ---------
+# Odpověď na otázku „co je T-314?". Dnes je to práce na minuty a přes čtyři soubory:
+# blok žije v CHECKLIST.md NEBO v subchecklistu, dlouhý důkaz je odstěhovaný do archivu,
+# souvislosti visí v `depends-on` (a ten se čte jen jedním směrem), historie je v `## Log`,
+# v sidecar logu a v gitu. Nástroj to má z definice všechno pod rukou — jen to nikdy
+# nesložil dohromady. `cz stats` je pohled na CELEK, `cz show` je pohled na JEDNU položku.
+
+_SHOW_CLIP = 40                 # řádků na jeden archivní blok, dokud nepřijde --full
+
+# Služební sekce — hlásit u položky „sekce Meta" je horší než nehlásit sekci vůbec.
+# V subchecklistu (položky leží pod `---` bez nadpisu) by to jinak vyšlo pokaždé.
+_SERVICE_SECTIONS = {"meta", "log", "nahlášené", "deník", "diary", "reported"}
+
+
+def _pl(n, one, few, many):
+    """České skloňování za číslovkou: 1 zmínka · 2 zmínky · 5 zmínek."""
+    return one if n == 1 else (few if 2 <= n <= 4 else many)
+
+
+def _clip(s, n):
+    lines = s.splitlines()
+    if len(lines) <= n:
+        return s
+    return "\n".join(lines[:n]) + f"\n… (+{len(lines) - n} řádků — celé s `--full`)"
+
+
+def _all_ids(text, path):
+    ids = [i for (_s, i, _n, _b) in _stat_blocks(text)]
+    for _sid, _rel, body in _sub_checklists(text, path):
+        ids += [i for (_s, i, _n, _b) in _stat_blocks(body)]
+    return ids
+
+
+def _id_num(id_):
+    """(14,) pro `T-014`, (24, 1) pro `T-24.1`. None, když to ID není."""
+    m = re.fullmatch(rf"({R.ID_PATTERN})", id_)
+    return tuple(int(p) for p in m.group(1)[2:].split(".")) if m else None
+
+
+def _norm_id(text, path, raw):
+    """Vstup od člověka → skutečné ID. `314`, `t-14` i `` `T-014` `` míří na totéž.
+
+    Tahle tolerance patří JEN sem. `cz done 14` by mlčky uhodl špatnou položku a zapsal
+    do ní důkaz; `cz show` nic nemění, takže uhodnutí nanejvýš ukáže něco jiného."""
+    q = re.sub(r"^T[-_ ]?", "T-", raw.strip().strip("`").upper())
+    if re.fullmatch(r"\d+(?:\.\d+)*", q):
+        q = "T-" + q
+    ids = _all_ids(text, path)
+    if q in ids or (want := _id_num(q)) is None:
+        return q
+    return next((i for i in ids if _id_num(i) == want), q)
+
+
+def _locate_item(path, text, id_):
+    """(soubor, text souboru, span) — kořen, jinak první subchecklist, jinak (…, None)."""
+    span = item_block_span(text, id_)
+    if span:
+        return path, text, span
+    root = R.umbrella_root(path)
+    for _sid, rel, body in _sub_checklists(text, path):
+        sspan = item_block_span(body, id_)
+        if sspan:
+            return os.path.join(root, rel), body, sspan
+    return path, text, None
+
+
+def _index_items(path, text):
+    """{id: {state, title, file, block}} přes kořen I všechny subchecklisty.
+
+    Jeden rejstřík na celý strom je tu podstatný: `depends-on` běžně míří PŘES hranici
+    souboru (dítě deštníku čeká na položku z kořene) a rozřešení v mezích jednoho souboru
+    by na takovou závislost odpovědělo „není v tomhle souboru", což je fakticky nepravda.
+    Kořen má přednost — při duplicitním ID (které stejně padá na `cz check`) ať aspoň
+    ukazujeme tu položku, ke které vede `cz done`."""
+    idx = {}
+    for rel, body in [(None, text)] + [(r, b) for _s, r, b in _sub_checklists(text, path)]:
+        for (s, i, n, b) in _stat_blocks(body):
+            idx.setdefault(i, {"state": s, "title": _short(n, 80), "file": rel, "block": b})
+    return idx
+
+
+def _dep_entry(idx, did):
+    e = idx.get(did)
+    return {"id": did, "state": e["state"] if e else "?",
+            "title": e["title"] if e else "— takové ID v projektu není",
+            "file": e["file"] if e else None}
+
+
+def _deps_of(block, idx):
+    m = re.search(r"(?m)^[ \t]*- depends-on:[ \t]*(.*)$", block or "")
+    return [_dep_entry(idx, d) for d in (re.findall(R.ID_PATTERN, m.group(1)) if m else [])]
+
+
+def _reverse_deps(idx, id_):
+    """Kdo čeká NA tuhle položku. `depends-on` se čte jen dopředu, ale otázka „co se
+    rozjede, až tohle doběhne" je přesně ta, kvůli které se člověk na položku ptá."""
+    out = []
+    for i, e in idx.items():
+        m = re.search(r"(?m)^[ \t]*- depends-on:[ \t]*(.*)$", e["block"])
+        if i != id_ and m and id_ in re.findall(R.ID_PATTERN, m.group(1)):
+            out.append({"id": i, "state": e["state"], "title": e["title"], "file": e["file"]})
+    return out
+
+
+def _family(path, idx, id_, block):
+    """Rodič, děti a subchecklist. Strom drží TŘI různá pole (`parent:`, `split-into:`,
+    `[>↑]` + jméno souboru) podle toho, kterým rozpadem položka vznikla — ptát se na to
+    třemi způsoby je věc nástroje, ne člověka."""
+    out = {"parent": None, "children": [], "subchecklist": None}
+
+    pm = re.search(rf"parent:[ \t]*({R.ID_PATTERN})", block or "")
+    par = pm.group(1) if pm else (id_.rsplit(".", 1)[0] if "." in id_ else None)
+    if par:
+        out["parent"] = _dep_entry(idx, par)
+
+    kids = re.findall(R.ID_PATTERN, _field(block or "", "split-into"))
+    kids += [i for i, e in idx.items()
+             if re.search(rf"parent:[ \t]*{re.escape(id_)}\b", e["block"]) and i not in kids]
+    out["children"] = [_dep_entry(idx, k) for k in kids]
+
+    tgt = R.umbrella_target(id_, R.umbrella_root(path))
+    if tgt and os.path.exists(tgt):
+        try:
+            body = R.read(tgt)
+        except OSError:
+            body = ""
+        blocks = _stat_blocks(body)
+        out["subchecklist"] = {"file": os.path.relpath(tgt, R.umbrella_root(path)),
+                               "total": len(blocks), "counts": _count_states(blocks)}
+    return out
+
+
+def _log_mentions(path, text, fpath, ftext, id_):
+    """Řádky Logu, které ID zmiňují — z `## Log` i ze sidecaru, kořene i subchecklistu.
+    Shoda je na CELÉ ID (přes ID_PATTERN), aby `T-14` nechytalo `T-140`."""
+    srcs = [("## Log", _log_section_lines(text)),
+            (os.path.basename(R.log_path_for(path)),
+             [l for l in R.read_log(path).splitlines() if l.strip().startswith("- ")])]
+    if os.path.abspath(fpath) != os.path.abspath(path):
+        base = os.path.basename(fpath)
+        srcs += [(f"## Log ({base})", _log_section_lines(ftext)),
+                 (os.path.basename(R.log_path_for(fpath)),
+                  [l for l in R.read_log(fpath).splitlines() if l.strip().startswith("- ")])]
+    out, seen = [], set()
+    for src, lines in srcs:
+        for l in lines:
+            key = l.strip()
+            if id_ in re.findall(R.ID_PATTERN, l) and key not in seen:
+                seen.add(key)
+                out.append({"src": src, "line": key})
+    return out
+
+
+def _archive_hits(path, text, id_, skip=()):
+    """Zápisy pod kotvou `### <ID>` v archivech.
+
+    Hledá i tam, kam blok NEODKAZUJE: `cz done` s dlouhým důkazem stěhuje text do archivu
+    a v živém souboru nechá odkaz v `proof:`, ne v `kontext:` — rozřešení přes `kontext:`
+    (které dělá kolový balíček) ho tedy mine. `skip` jsou soubory, které `kontext:` už
+    rozřešil; vypsat týž text dvakrát pod dvěma nadpisy je horší než ho nevypsat."""
+    d = os.path.dirname(os.path.abspath(path)) or "."
+    names, out = [], []
+    for kind in ARCHIVE_DEFAULTS:
+        for nm in (_archive_file(text, kind), ARCHIVE_DEFAULTS[kind]):
+            if nm and nm not in names and nm not in skip:
+                names.append(nm)
+    for nm in names:
+        blk = _archive_block(os.path.join(d, nm), id_)
+        if blk:
+            out.append({"file": nm, "block": blk})
+    return out
+
+
+def _git_mentions(path, id_, n=10):
+    """Commity k položce. Přednost má zpráva (kolo commituje `R262 · T-014 · …`); když
+    žádná ID nenese, aspoň commity, které sáhly na jeho blok v checklistu."""
+    d = os.path.dirname(os.path.abspath(path)) or "."
+
+    def run(*args):
+        r = subprocess.run(["git", "-C", d, "log", "--oneline", "-n", str(n), *args],
+                           capture_output=True, text=True)
+        return [l for l in r.stdout.splitlines() if l.strip()] if r.returncode == 0 else []
+
+    hits = run("-F", f"--grep={id_}")
+    if hits:
+        return hits, "zpráva commitu"
+    return run(f"-G{id_.replace('.', chr(92) + '.')}", "--", os.path.abspath(path)), "změna bloku"
+
+
+def gather_show(path, raw):
+    """Sesbírá všechno o jedné položce do dictu (společné pro lidský výstup i --json)."""
+    text = R.read(path)
+    id_ = _norm_id(text, path, raw)
+    idx = _index_items(path, text)
+    fpath, ftext, span = _locate_item(path, text, id_)
+    block = ftext[span[0]:span[1]].rstrip() if span else None
+    sec = _section_at(ftext, span[0]) if span else None
+    sec_name = sec[2] if sec and sec[2].strip().lower() not in _SERVICE_SECTIONS else None
+    ctx, notes = _resolve_kontext(fpath, block, id_) if block else ([], [])
+    lint = [e for e in R.lint(ftext, fpath) + R.lint_warnings(ftext, fpath)
+            if id_ in re.findall(R.ID_PATTERN, e)]
+    git, git_how = _git_mentions(path, id_)
+    m = re.match(rf"^[ \t]*- \[({R.STATE_ALT})\] `{re.escape(id_)}`[ \t]*(.*)", block or "")
+    return {
+        "id": id_, "query": raw, "found": bool(block),
+        "state": m.group(1) if m else None,
+        "state_name": _STATE_NAME.get(m.group(1), m.group(1)) if m else None,
+        "title": m.group(2).strip() if m else None,
+        "file": os.path.relpath(os.path.abspath(fpath),
+                                os.path.dirname(os.path.abspath(path))) if block else None,
+        "is_subchecklist": os.path.abspath(fpath) != os.path.abspath(path),
+        "section": sec_name,
+        "round": R.get_round(text), "version": meta_get(text, "version", "—"),
+        "block": block,
+        "deps": _deps_of(block, idx) if block else [],
+        "blocks": _reverse_deps(idx, id_),
+        "family": _family(path, idx, id_, block) if block else
+                  {"parent": None, "children": [], "subchecklist": None},
+        "kontext": [{"file": f, "block": b} for f, b in ctx],
+        "archive": _archive_hits(path, text, id_, skip={f for f, _b in ctx}),
+        "log": _log_mentions(path, text, fpath, ftext, id_),
+        "reopens": R.reopen_counts(R.read_log(path)).get(id_, 0),
+        "reported": [l for l in _reported_lines(text) if id_ in re.findall(R.ID_PATTERN, l)],
+        "inbox": [{"n": n, "done": dn, "when": w, "who": who, "text": t}
+                  for (n, dn, w, who, t) in _inbox_entries(inbox_path(path))
+                  if id_ in re.findall(R.ID_PATTERN, t)],
+        "lint": lint,
+        "git": git, "git_how": git_how,
+        "notes": notes,
+    }
+
+
+def cmd_show(path, a):
+    """Všechno, co nástroj o položce ví. Čistě read-only.
+
+    Když položka v žádném checklistu není, NEKONČÍ mlčením: log, archiv i git se prohledají
+    stejně. Zrušená nebo zeštíhlená položka („kam se podělo T-314?") je přesně ten případ,
+    kdy se člověk ptá — a odpověď „neznám" by byla lež, protože stopy po ní nástroj má."""
+    d = gather_show(path, a.id)
+    if getattr(a, "json", False):
+        print(json.dumps(d, ensure_ascii=False, indent=2))
+        return
+    full = getattr(a, "full", False)
+    clip = 10 ** 9 if full else _SHOW_CLIP
+    i = d["id"]
+
+    if d["found"]:
+        print(f"cz show {i} — [{d['state']}] {d['state_name']} · „{d['title'] or '—'}\"")
+        kde = f"  kde:      {d['file']}"
+        if d["section"]:
+            kde += f" › sekce „{d['section']}\""
+        if d["is_subchecklist"]:
+            kde += "   (subchecklist deštníku — měň ho přes `cz -f …`)"
+        print(kde + f"   ·  kolo {d['round']}, checklist v{d['version']}")
+        print()
+        print(d["block"])
+    else:
+        print(f"cz show {i} — v žádném checklistu NENÍ "
+              f"(kořen ani subchecklisty; hledáno jako `{d['query']}`)")
+        print(f"  kolo {d['round']}, checklist v{d['version']} — stopy níž, pokud nějaké jsou.")
+
+    def sec(title, items, render=lambda x: f"    - {x}"):
+        if not items:
+            return
+        print(f"\n  {title}")
+        for it in items:
+            print(render(it))
+
+    def dep(b, label=""):
+        return (f"    - {label}{b['id']} · [{b['state']}] · {b['title']}"
+                + (f"   ({b['file']})" if b["file"] else ""))
+
+    sec("čeká na (depends-on):", d["deps"], dep)
+    sec("blokuje (čeká na tohle):", d["blocks"], dep)
+
+    fam = d["family"]
+    rod = [dep(fam["parent"], "rodič:  ")] if fam["parent"] else []
+    rod += [dep(k, "dítě:   ") for k in fam["children"]]
+    if fam["subchecklist"]:
+        s = fam["subchecklist"]
+        rod.append(f"    - subchecklist: {s['file']} ({s['total']} "
+                   f"{_pl(s['total'], 'položka', 'položky', 'položek')}: "
+                   f"{_fmt_counts(s['counts'])})")
+    sec("rodina:", rod, lambda x: x)
+
+    for k in d["kontext"]:
+        print(f"\n  kontext z `{k['file']}` (pole kontext:):")
+        print(_clip(k["block"], clip))
+    for arch in d["archive"]:
+        print(f"\n  archiv `{arch['file']}` (kotva ### {i}):")
+        print(_clip(arch["block"], clip))
+
+    if d["log"]:
+        n = len(d["log"])
+        rp = f", {d['reopens']}× REOPEN" if d["reopens"] else ""
+        print(f"\n  log ({n} {_pl(n, 'zmínka', 'zmínky', 'zmínek')}{rp}):")
+        for l in d["log"][-(10 ** 9 if full else 10):]:
+            print(f"    - [{l['src']}] {_short(l['line'], 160) if not full else l['line']}")
+
+    sec("nahlášené:", d["reported"], lambda x: f"    - {_short(x, 160)}")
+    sec("inbox:", d["inbox"],
+        lambda e: f"    - #{e['n']} {'[x]' if e['done'] else '[ ]'} {e['when']} "
+                  f"{e['who']}: {_short(e['text'], 120)}")
+    sec(f"git ({d['git_how']}):", d["git"], lambda x: f"    {x}")
+    sec("check — nálezy k téhle položce:", d["lint"], lambda x: f"    - {x}")
+    sec("hlášky nástroje:", d["notes"], lambda x: f"    - ⚠ {x}")
+
+    if not d["found"] and not (d["archive"] or d["log"] or d["git"] or d["inbox"]):
+        print(f"\n  Nic. Ani v logu, ani v archivu, ani v gitu — {i} nejspíš nikdy neexistovalo."
+              f"\n  (další volné ID je {meta_get(R.read(path), 'next-id', '—')})")
+
+
 # --------- update: aktualizuj NÁSTROJ czechlist (cz + runner.py) z upstreamu ---------
 # Pointa: v cizím repu (kam se czechlist jen zkopíroval) stáhne novější vydání a
 # přepíše lokální kopie nástroje. NEsahá na CHECKLIST.md ani na kód projektu — jen na sebe.
@@ -2380,6 +2693,12 @@ def main():
     s.add_argument("-s", "--section", help="drain: cílová sekce v checklistu")
     s.add_argument("--force", action="store_true", help="drain: přebij živý zámek kola")
     sub.add_parser("last", help="poslední uzavřená položka ([x]/[?]) s proof/verify")
+    s = sub.add_parser("show", aliases=["about", "info"],
+                       help="všechno, co nástroj o jedné položce ví (read-only)")
+    s.add_argument("id", help="ID položky — `T-314`, `t-314` i `314`")
+    s.add_argument("--full", action="store_true",
+                   help="nezkracuj archivní bloky ani log")
+    s.add_argument("--json", action="store_true", help="strojový výstup")
     s = sub.add_parser("slim", help="zeštíhli soubor: hotové bloky s commit-proofem do archivu")
     s.add_argument("--dry-run", action="store_true",
                    help="vypiš rozvahu a NEZAPISUJ (doporučeno napoprvé)")
@@ -2412,7 +2731,7 @@ def main():
      "report": cmd_report, "resolve": cmd_resolve, "diary": cmd_diary,
      "lock": cmd_lock, "sync": cmd_sync, "init": cmd_sync, "doctor": cmd_doctor,
      "stats": cmd_stats, "log": cmd_log, "last": cmd_last, "slim": cmd_slim,
-     "inbox": cmd_inbox,
+     "inbox": cmd_inbox, "show": cmd_show, "about": cmd_show, "info": cmd_show,
      "update": cmd_update}[a.cmd](a.file, a)
 
 

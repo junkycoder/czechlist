@@ -124,7 +124,16 @@ python3 cz last
 python3 cz log --tail 10
 python3 cz log --since-round 250
 
-# 1f) KOLOVÝ BALÍČEK (v0.9.0) — soběstačný vstup pro jedno kolo.
+# 1f) „CO JE T-314?" — všechno, co nástroj o jedné položce ví, jedním příkazem.
+#     Blok verbatim (i když leží v subchecklistu), depends-on OBĚMA směry, rodina
+#     (rodič/děti/subchecklist), kontext z archivu inline, zmínky v ## Log i v sidecaru
+#     i v gitu, nahlášené, inbox, nálezy `cz check`. Read-only.
+#     ID bere tolerantně: `T-314`, `t-314` i `314`. Aliasy: `about`, `info`.
+python3 cz show T-314
+python3 cz show T-314 --full     # nezkracuj archivní bloky ani log
+python3 cz show T-314 --json     # pro orchestrátor
+
+# 1g) KOLOVÝ BALÍČEK (v0.9.0) — soběstačný vstup pro jedno kolo.
 #     Kolo pak CHECKLIST.md neotvírá vůbec: dostane položku verbatim, rozřešený
 #     kontext z archivu, depends-on i se stavy, invarianty a DoD své sekce,
 #     poslední 3 řádky logu a blok předchůdce k auditu.
@@ -134,7 +143,7 @@ python3 cz next --packet --out kolo.md          # do souboru
 python3 cz next --packet --json                 # pro orchestrátor
 python3 cz next --batch T-337,T-338,T-339       # dávkové kolo, invarianty jednou
 
-# 1g) INBOX (v0.9.2) — vlastník píše I ZA BĚHU KOLA.
+# 1h) INBOX (v0.9.2) — vlastník píše I ZA BĚHU KOLA.
 #      Nesahá na CHECKLIST.md, nebere next-id, nekouká na zámek. Hlavní session
 #      pak mezi koly vybrané záznamy převede na položky; nic se nemaže.
 python3 cz inbox "klient chce jinou fakturaci"
@@ -143,14 +152,14 @@ python3 cz inbox --list
 python3 cz inbox drain                                  # co je ve frontě
 python3 cz inbox drain --take 1,3 -s "Sekce A"          # převeď vybrané
 
-# 1h) ZEŠTÍHLENÍ (v0.9.0) — hotové bloky s commit-proofem a dlouhý kontext
+# 1i) ZEŠTÍHLENÍ (v0.9.0) — hotové bloky s commit-proofem a dlouhý kontext
 #     otevřených položek do archivu, do živého souboru stub + odkaz.
 #     Před zápisem porovná před/po (sekce, popisné řádky, INV-, DoD, ID, cz stats)
 #     a při JAKÉMKOLI rozdílu nezapíše nic a řekne co by se ztratilo.
 python3 cz slim --dry-run                       # rozvaha, nic nezapíše
 python3 cz slim
 
-# 1i) v cizím repu, kam ses czechlist zkopíroval: aktualizuj NÁSTROJ na novější vydání
+# 1j) v cizím repu, kam ses czechlist zkopíroval: aktualizuj NÁSTROJ na novější vydání
 #     (stáhne cz + runner.py z upstreamu; --check jen zjistí, --ref přišpendlí verzi)
 python3 cz update
 
@@ -204,7 +213,7 @@ Obě běží přes skutečný `runner.py`, takže zároveň ověřují validaci 
 
 ```
 runner.py                 model-agnostický runner (smyčka + validace + fail-fast + --check lint)
-cz                        CLI pro lidský vstup s realtime validací (vč. `cz sync`/`cz doctor`/`cz stats`/`cz log`/`cz last`)
+cz                        CLI pro lidský vstup s realtime validací (vč. `cz sync`/`cz doctor`/`cz stats`/`cz log`/`cz last`/`cz show`)
 CHECKLIST.template.md      prázdná šablona k okamžitému použití
 LICENSE                    MIT
 .env.local.example         vzor pro tokeny (zkopíruj na .env.local, negituje se)
