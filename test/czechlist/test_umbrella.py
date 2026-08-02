@@ -284,12 +284,109 @@ class TestErrorCodes(unittest.TestCase):
             self.assertEqual(R.lint(R.read(p), p), [])
 
 
+class TestOrphanSubchecklistIsReported(unittest.TestCase):
+    """W-SUBCHECKLIST-ORPHAN (T-392) — soubor v czechlist/ bez rodiče v checklistu.
+
+    Opačný směr než W-UMBRELLA-MISSING (marker bez souboru). Selže tiše: k dětem se
+    chodí JEN přes marker `[>↑]` rodiče, takže bez něj je celý subchecklist pro nástroj
+    neviditelný. Doloženo `T-282` — 53 KB a 7 dětí mimo dosah 52 kol.
+    """
+
+    def test_file_without_any_parent_is_reported(self):
+        with Sandbox() as s:
+            s.write("czechlist/T-282-vyber-entit.md", HEAD + "- [ ] `T-282.5` dítě\n")
+            p = s.write("CHECKLIST.md", HEAD + "- [ ] `T-900` něco jiného\n")
+            warns = R.lint_warnings(R.read(p), p)
+            self.assertEqual(codes(warns), ["W-SUBCHECKLIST-ORPHAN"])
+            self.assertIn("T-282-vyber-entit.md", warns[0])
+
+    def test_it_is_a_warning_not_an_error(self):
+        """Nesmí shodit `cz check` ani zápis — jinak by osiřelý soubor zablokoval kolo."""
+        with Sandbox() as s:
+            s.write("czechlist/T-282-vyber-entit.md", HEAD)
+            p = s.write("CHECKLIST.md", HEAD + "- [ ] `T-900` něco jiného\n")
+            self.assertEqual(R.lint(R.read(p), p), [])
+
+    def test_names_the_consequence_not_just_the_file(self):
+        with Sandbox() as s:
+            s.write("czechlist/T-282-vyber-entit.md", HEAD)
+            p = s.write("CHECKLIST.md", HEAD)
+            msg = R.lint_warnings(R.read(p), p)[0]
+            self.assertIn("NEMÁ RODIČE", msg)
+            self.assertIn("cz next", msg)
+
+    def test_live_umbrella_parent_is_not_reported(self):
+        with Sandbox() as s:
+            s.write("czechlist/T-019-uzivatele.md", HEAD)
+            p = s.write("CHECKLIST.md", HEAD + "- [>↑] `T-019` Deštník\n")
+            self.assertEqual(codes(R.lint_warnings(R.read(p), p)), [])
+
+    def test_closed_umbrella_in_the_shelf_is_not_reported(self):
+        """Většina souborů v czechlist/ je legitimní: rodič je [x] a odešel do regálu."""
+        with Sandbox() as s:
+            s.write("czechlist/T-050-ostrovy.md", HEAD)
+            s.write("REGAL.md", "# regál\n\n- [x] `T-050` Hotový deštník\n")
+            p = s.write("CHECKLIST.md",
+                        HEAD.replace("- next-id: T-900\n",
+                                     "- next-id: T-900\n- archive-items: REGAL.md\n"))
+            self.assertEqual(codes(R.lint_warnings(R.read(p), p)), [])
+
+    def test_nested_umbrella_from_another_subchecklist_is_not_reported(self):
+        """Rodič nemusí být v kořeni — vnořený deštník na něj smí ukázat ze subchecklistu."""
+        with Sandbox() as s:
+            s.write("czechlist/T-019-rodic.md", HEAD + "- [>↑] `T-118` hlouběji\n")
+            s.write("czechlist/T-118-vnoreny.md", HEAD + "- [ ] `T-118.1` dítě\n")
+            p = s.write("CHECKLIST.md", HEAD + "- [>↑] `T-019` Deštník\n")
+            self.assertEqual(codes(R.lint_warnings(R.read(p), p)), [])
+
+    def test_self_reference_does_not_mask_the_orphan(self):
+        """`[>↑]` sám na sebe uvnitř souboru není rodič — to je E-UMBRELLA-CYCLE."""
+        with Sandbox() as s:
+            s.write("czechlist/T-282-vyber-entit.md", HEAD + "- [>↑] `T-282` sám na sebe\n")
+            p = s.write("CHECKLIST.md", HEAD)
+            self.assertEqual(codes(R.lint_warnings(R.read(p), p)), ["W-SUBCHECKLIST-ORPHAN"])
+
+    def test_child_file_with_dotted_id_is_not_reported(self):
+        """Dítě patří svému subchecklistu; kořen o něm vědět nemá (SPEC § 5.5)."""
+        with Sandbox() as s:
+            s.write("czechlist/T-019-rodic.md", HEAD)
+            s.write("czechlist/T-019.3-dite.md", HEAD)
+            p = s.write("CHECKLIST.md", HEAD + "- [>↑] `T-019` Deštník\n")
+            self.assertEqual(codes(R.lint_warnings(R.read(p), p)), [])
+
+    def test_subchecklist_does_not_scan_the_root_dir(self):
+        """Lint SAMOTNÉHO subchecklistu tenhle kód nespouští — jinak by ho platil každý zápis."""
+        with Sandbox() as s:
+            sub = s.write("czechlist/T-019-rodic.md",
+                          "<!-- lcl:v1 -->\n# T\n\n## Meta\n- parent: T-019\n- next-id: T-019.9\n\n")
+            s.write("czechlist/T-282-sirotek.md", HEAD)
+            s.write("CHECKLIST.md", HEAD)
+            self.assertEqual(codes(R.lint_warnings(R.read(sub), sub)), [])
+
+
 class TestRealProject(unittest.TestCase):
     """Nad skutečným repem — jen čte."""
 
     def test_root_checklist_clean(self):
         p = os.path.join(ROOT, "CHECKLIST.md")
         self.assertEqual(R.lint(R.read(p), p), [])
+
+    def test_no_orphan_subchecklist_left(self):
+        """Přejímka `T-392`: každý `czechlist/T-*.md` má rodiče (živého, nebo [x] v regálu).
+
+        Tenhle test by `T-282` chytil hned v R244 — proto tu je.
+        """
+        p = os.path.join(ROOT, "CHECKLIST.md")
+        orphans = [w for w in R.lint_warnings(R.read(p), p)
+                   if w.startswith("W-SUBCHECKLIST-ORPHAN")]
+        self.assertEqual(orphans, [])
+
+    def test_t282_umbrella_is_back_and_resolves(self):
+        p = os.path.join(ROOT, "CHECKLIST.md")
+        ids = [i for i, _h in R.umbrella_items(R.read(p))]
+        self.assertIn("T-282", ids, "T-282 zase zmizel z CHECKLIST.md (viz T-392)")
+        self.assertEqual(R.umbrella_candidates("T-282", ROOT),
+                         ["T-282-vyber-entit-v-navigaci.md"])
 
     def test_every_umbrella_resolves(self):
         p = os.path.join(ROOT, "CHECKLIST.md")

@@ -204,6 +204,70 @@ ok("bez --full se archiv zkrátí", "celé s `--full`" in run("T-006")[0])
 ok("s --full je celý", "řádek 55" in run("T-006", full=True)[0])
 ARCHIVE = _orig
 
+# ---- regál (R-10): co odvezl `cz archive`, nesmí `show` prohlásit za neexistující ----
+# Švy mezi dvěma větvemi nástroje: `archive` uklízí hotové položky VERBATIM do regálu (ne pod
+# kotvu `### <ID>`, jak to dělá `done` s dlouhým důkazem), takže hledání archivu přes kotvy
+# ho mine. Bez tohohle testu `show` na všechno uklizené odpoví „nejspíš nikdy neexistovalo".
+SHELF_DOC = """<!-- lcl:v1 -->
+# Regálový projekt
+
+## Meta
+- lang: cs
+- round: 3
+- version: 0.1.0
+- next-id: T-042
+- lock: none
+
+## A. Jádro
+- [ ] `T-041` Navázat na hotovou věc
+  - why: čeká na položku, která je už v regálu
+  - depends-on: T-040
+  - proof:
+"""
+
+SHELF = """<!-- lcl:archive:v1 -->
+# Regál hotových položek — regálový projekt
+
+## A. Jádro
+
+- [x] `T-040` Hotová a odvezená položka
+  - why: byla hotová, tak šla z živého souboru pryč
+  - depends-on: —
+  - proof: ověřeno commitem abc1234
+"""
+
+
+def run_shelf(id_, **kw):
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "CHECKLIST.md")
+        for p, t in ((path, SHELF_DOC), (os.path.join(tmp, "CHECKLIST_ARCHIVE.md"), SHELF)):
+            with open(p, "w", encoding="utf-8") as f:
+                f.write(t)
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            CZ.cmd_show(path, _Args(id_, **kw))
+        return buf.getvalue()
+
+
+shelved = run_shelf("T-040")
+ok("regál: položka se najde", "cz show T-040 — [x] hotovo · „Hotová a odvezená položka\"" in shelved)
+ok("regál: řekne, kde leží", "CHECKLIST_ARCHIVE.md" in shelved and "regál" in shelved)
+ok("regál: blok verbatim", "  - proof: ověřeno commitem abc1234" in shelved)
+ok("regál: nehlásí „nic\"", "nejspíš nikdy neexistovalo" not in shelved)
+ok("regál: není subchecklist", "subchecklist deštníku" not in shelved)
+
+waiting = run_shelf("T-041")
+ok("regál: depends-on na archivovanou se rozřeší",
+   "T-040 · [x] · Hotová a odvezená položka" in waiting and "CHECKLIST_ARCHIVE.md" in waiting)
+
+ds = json.loads(run_shelf("T-040", json=True))
+ok("regál: json found + archived", ds["found"] and ds["archived"] and ds["state"] == "x")
+ok("regál: json se nelintuje", ds["lint"] == [])
+dl = json.loads(run_shelf("T-041", json=True))
+ok("živá položka archived=False", dl["found"] and dl["archived"] is False)
+ok("regál: cizí ID pořád odpoví po pravdě",
+   "nejspíš nikdy neexistovalo" in run_shelf("T-777"))
+
 
 if fails:
     print("✘ test_show:")

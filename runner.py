@@ -29,7 +29,7 @@ import tempfile
 
 # Verze nástroje czechlist (runner + cz). Jediný zdroj pravdy pro `cz update`,
 # které podle ní pozná, jestli je v upstreamu novější vydání. Drž v souladu s git tagem vX.Y.Z.
-__version__ = "0.10.0"
+__version__ = "0.11.0"
 
 STALE_LOCK_MINUTES = 30
 # Jediný zdroj pravdy pro tvar ID položky: rodič `T-135`, dítě `T-135.1`, vnouče
@@ -263,8 +263,94 @@ def release_lock(path: str, agent: str) -> None:
 
 
 # --------------------------------------------------------------------------- #
+#  Regál archivovaných položek (R-10) — hotová položka opouští živý soubor I S ID
+# --------------------------------------------------------------------------- #
+# Změřeno v mBlue 1. 8. 2026: 258 hotových položek drží ~71 KB = 35 % živého souboru,
+# a kolo je NIKDY nečte — `cz next` je přeskakuje, kolový balíček je nenabízí. Platí se
+# za ně při každém `grep`u, každém `cz check` a v každé velikostní ráčně; `cz slim` se na
+# nich vyčerpal (uvolňoval už jen 1 307 B) a strop se musel dočasně zvednout.
+#
+# `cz slim` je krátí na stub, ale stub v souboru ZŮSTÁVÁ. R-10 jde o krok dál: blok
+# odchází CELÝ, verbatim, do regálu vedle checklistu, a nástroj si ho tam najde. Tím
+# přestává platit rovnice „ID v projektu = řádek v živém souboru", na které stálo
+# všechno ostatní — proto tenhle jeden pohled (`read_overlay`) a proto ho používají
+# VŠECHNY read-only analýzy: depends-on, stats, audit předchůdce, rollup deštníků.
+#
+# ⚠️ ZAPISOVAT se smí výhradně do živého textu. Overlay je POHLED, ne soubor; kdo do něj
+# zapíše, zapsal do konkatenace dvou souborů a přišel o oba.
+ARCHIVE_ITEMS_SUFFIX = "_ARCHIVE.md"
+_ARCHIVE_META_RE = re.compile(r"(?m)^- archive-items:[ \t]*(\S.*)$")
+
+
+def archive_items_path(path: str, text: str | None = None) -> str:
+    """Cesta k regálu pro daný checklist: `archive-items:` z `## Meta`, jinak konvence
+    `<jméno>_ARCHIVE.md` VEDLE checklistu.
+
+    Konvence musí být odvozená ze jména souboru, ne pevná: subchecklist v `czechlist/`
+    má vlastní regál. Kdyby ho neměl, archivace dítěte deštníku by sáhla do regálu
+    kořene a rollup rodiče by se ptal špatného souboru."""
+    d = os.path.dirname(os.path.abspath(path)) or "."
+    if text is None:
+        try:
+            text = read(path)
+        except OSError:
+            text = ""
+    m = _ARCHIVE_META_RE.search(text)
+    if m:
+        return os.path.join(d, m.group(1).strip())
+    stem = os.path.splitext(os.path.basename(path))[0]
+    return os.path.join(d, stem + ARCHIVE_ITEMS_SUFFIX)
+
+
+def archive_text(path: str | None, text: str | None = None) -> str:
+    """Obsah regálu, nebo prázdno. Regál je NEPOVINNÝ — projekt, který ho nemá, se
+    chová přesně jako před R-10, takže se nic nemusí migrovat naráz."""
+    if not path:
+        return ""
+    try:
+        return read(archive_items_path(path, text))
+    except OSError:
+        return ""
+
+
+def read_overlay(path: str | None, text: str | None = None) -> str:
+    """Živý soubor + regál jako JEDEN text. Pro read-only analýzy, které se ptají
+    „jaké položky projekt má", ne „co je v souboru"."""
+    if text is None:
+        text = read(path) if path else ""
+    a = archive_text(path, text)
+    return text.rstrip("\n") + "\n\n" + a if a.strip() else text
+
+
+def archived_items(path: str | None, text: str | None = None) -> list[tuple[str, str, list[str]]]:
+    return parse_items(archive_text(path, text))
+
+
+def archived_ids(path: str | None, text: str | None = None) -> set[str]:
+    return {i for (_s, i, _d) in archived_items(path, text)}
+
+
+def archived_done_ids(path: str | None, text: str | None = None) -> set[str]:
+    """Jen `[x]`. Zrušená `[-]` závislost NEODEMYKÁ — přesně jako v živém souboru."""
+    return {i for (s, i, _d) in archived_items(path, text) if s == "x"}
+
+
+# --------------------------------------------------------------------------- #
 #  Parsování položek (stav, ID, závislosti) + fail-fast stopka
 # --------------------------------------------------------------------------- #
+# `depends-on` je POLE, ne slovo v próze (T-390). Musí stát na vlastním řádku jako
+# `  - depends-on: …`; text „`depends-on: T-282.7`" uvnitř `why:`/`notes:` se ignoruje.
+#
+# PROČ TO NENÍ KOSMETIKA: staré `re.search(r"depends-on:…")` bralo PRVNÍ výskyt kdekoli
+# v bloku. Položka, která o závislostech jen mluví, si tím vyrobila cizí `depends-on` —
+# a protože nesplněná závislost položku tiše vyřadí z `actionable_frontier`, `cz next` ji
+# nikdy nenabídne. Vypadá to jako „na to ještě nedošlo", ne jako chyba. Doloženo na
+# `T-390` samotné: `depends-on: —`, ale parser z její `why:` přečetl
+# ['T-282.7', 'T-282.7', 'T-282'] a položka o rozbitých závislostech byla kvůli rozbité
+# závislosti mimo frontu. Ve všech 247 `depends-on` v mBlue je pole zapsané takhle.
+_DEP_FIELD_RE = re.compile(r"(?m)^[ \t]*- depends-on:[ \t]*(.*)$")
+
+
 def parse_items(text: str) -> list[tuple[str, str, list[str]]]:
     """Vrátí [(state, id, depends_on_ids), ...]."""
     items = []
@@ -273,7 +359,7 @@ def parse_items(text: str) -> list[tuple[str, str, list[str]]]:
         if not m:
             continue
         state, id_ = m.group(1), m.group(2)
-        dm = re.search(r"depends-on:[ \t]*(.*)", block)
+        dm = _DEP_FIELD_RE.search(block)
         deps = re.findall(ID_PATTERN, dm.group(1)) if dm else []
         items.append((state, id_, deps))
     return items
@@ -292,16 +378,19 @@ def parent_of(text: str) -> dict[str, str]:
     return out
 
 
-def closable_umbrellas(text: str) -> list[str]:
+def closable_umbrellas(text: str, path: str | None = None) -> list[str]:
     """[>] rodiče, jejichž všechny děti jsou [x] → dozrály ke sbalení v konsolidaci.
 
     Schválně JEN inline `[>]`: děti `[>↑]` leží v jiném souboru a SPEC § 5.5 zakazuje
     načítat ho kvůli tomuhle předem (líné načítání). Rollup `[>↑]` je věc drill-downu.
-    """
+
+    Stavy dětí se s `path` berou z OVERLAY (R-10): hotové dítě už v živém souboru být
+    nemusí, a kdyby se hledalo jen tam, rodič by nedozrál nikdy."""
     items = parse_items(text)
-    state_by = {i: s for (s, i, _) in items}
+    scope = read_overlay(path, text) if path else text
+    state_by = {i: s for (s, i, _) in parse_items(scope)}
     kids: dict[str, list[str]] = {}
-    for child, par in parent_of(text).items():
+    for child, par in parent_of(scope).items():
         kids.setdefault(par, []).append(child)
     out = []
     for (s, i, _) in items:
@@ -310,11 +399,15 @@ def closable_umbrellas(text: str) -> list[str]:
     return out
 
 
-def done_ids(text: str) -> set[str]:
-    return {i for (s, i, _) in parse_items(text) if s == "x"}
+def done_ids(text: str, path: str | None = None) -> set[str]:
+    """Hotová ID. S `path` i ta, která už z živého souboru odešla do regálu (R-10) —
+    bez toho by `depends-on: T-123` na archivovanou položku vypadalo jako nesplněná
+    závislost a `cz next` by následníka nikdy nepustil."""
+    return ({i for (s, i, _) in parse_items(text) if s == "x"}
+            | (archived_done_ids(path) if path else set()))
 
 
-def next_actionable(text: str) -> str | None:
+def next_actionable(text: str, path: str | None = None) -> str | None:
     """První položka v pořadí souboru, která je na řadě (`[ ]` nebo `[>↑]`) a má VŠECHNY
     závislosti ve stavu [x]. Jinak None.
 
@@ -322,14 +415,14 @@ def next_actionable(text: str) -> str | None:
     líné načítání). Rozbalení na konkrétní dítě dělá `next_actionable_deep`, která zná
     cestu k souboru. Kdo chce „položku, na které se pracuje", má volat ji (T-322).
     """
-    done = done_ids(text)
+    done = done_ids(text, path)
     for (s, i, deps) in parse_items(text):
         if s in WORKABLE_STATES and all(d in done for d in deps):
             return i
     return None
 
 
-def actionable_frontier(text: str) -> list[str]:
+def actionable_frontier(text: str, path: str | None = None) -> list[str]:
     """VŠECHNY položky na řadě (`[ ]` i `[>↑]`) se splněnými depends-on — ne jen první
     jako next_actionable. Šířka fronty = kolik úkolů by teoreticky šlo posouvat souběžně.
     Runner sám z toho nic nespouští — je to podklad pro Paralelizéra (viz níže).
@@ -338,7 +431,7 @@ def actionable_frontier(text: str) -> list[str]:
     jedno dítě" jeho děti serializuje, takže jsou to jeden pracovní proud, ne N souběžných.
     Díky tomu taky nemusí sahat na disk a zůstává čistě textová.
     """
-    done = done_ids(text)
+    done = done_ids(text, path)
     return [i for (s, i, deps) in parse_items(text)
             if s in WORKABLE_STATES and all(d in done for d in deps)]
 
@@ -360,7 +453,7 @@ def next_actionable_deep(text: str, path: str | None = None,
     """
     seen = _seen or frozenset()
     notes: list[str] = []
-    done = done_ids(text)
+    done = done_ids(text, path)
     root = umbrella_root(path) if path else None
     for (s, i, deps) in parse_items(text):
         if s not in WORKABLE_STATES or not all(d in done for d in deps):
@@ -370,34 +463,66 @@ def next_actionable_deep(text: str, path: str | None = None,
         # [>↑] — zkus rozbalit na dítě; když to nejde, deštník přeskoč s hláškou
         if root is None:
             return i, path, notes
-        if _depth >= UMBRELLA_MAX_DEPTH:
-            notes.append(f"{i}: strop zanoření deštníků ({UMBRELLA_MAX_DEPTH}) — přeskakuji")
-            continue
-        cands = umbrella_candidates(i, root)
-        if not cands:
-            notes.append(f"{i}: subchecklist czechlist/{i}*.md ještě neexistuje "
-                         "(W-UMBRELLA-MISSING) — přeskakuji")
-            continue
-        if len(cands) > 1:
-            notes.append(f"{i}: na id vychází víc souborů ({', '.join(cands)}) "
-                         "(E-UMBRELLA-AMBIGUOUS) — přeskakuji")
-            continue
-        target = os.path.join(root, UMBRELLA_DIR, cands[0])
-        if os.path.realpath(target) in seen:
-            notes.append(f"{i}: kruhový odkaz na {cands[0]} (E-UMBRELLA-CYCLE) — přeskakuji")
-            continue
-        try:
-            sub_text = read(target)
-        except OSError as e:                                   # pragma: no cover
-            notes.append(f"{i}: {cands[0]} se nedá přečíst ({e}) — přeskakuji")
-            continue
-        cid, cfile, cnotes = next_actionable_deep(
-            sub_text, target, seen | {os.path.realpath(target)}, _depth + 1)
+        cid, cfile, cnotes = _descend_umbrella(i, root, seen, _depth)
         notes += cnotes
         if cid:
             return cid, cfile, notes
-        notes.append(f"{i}: v {cands[0]} není žádná splnitelná položka — přeskakuji")
     return None, None, notes
+
+
+def _descend_umbrella(i: str, root: str | None, seen: frozenset,
+                      depth: int) -> tuple[str | None, str | None, list[str]]:
+    """Rozbal JEDEN deštník na první splnitelnou položku v jeho subchecklistu.
+
+    Vyříznuto z `next_actionable_deep` (T-393), aby totéž rozbalení mohl použít i ten,
+    kdo deštník nevybíral pořadím, ale dostal ho jmenovitě (`cz next --batch`). Kdyby se
+    to psalo podruhé, rozejdou se `--packet` a `--batch` znovu — přesně to byla vada.
+
+    NIKDY nespadne: chybějící cíl, nejednoznačnost, cyklus, nečitelný nebo prázdný
+    subchecklist → `(None, None, [důvod])`.
+    """
+    notes: list[str] = []
+    if root is None:
+        return None, None, notes
+    if depth >= UMBRELLA_MAX_DEPTH:
+        notes.append(f"{i}: strop zanoření deštníků ({UMBRELLA_MAX_DEPTH}) — přeskakuji")
+        return None, None, notes
+    cands = umbrella_candidates(i, root)
+    if not cands:
+        notes.append(f"{i}: subchecklist czechlist/{i}*.md ještě neexistuje "
+                     "(W-UMBRELLA-MISSING) — přeskakuji")
+        return None, None, notes
+    if len(cands) > 1:
+        notes.append(f"{i}: na id vychází víc souborů ({', '.join(cands)}) "
+                     "(E-UMBRELLA-AMBIGUOUS) — přeskakuji")
+        return None, None, notes
+    target = os.path.join(root, UMBRELLA_DIR, cands[0])
+    if os.path.realpath(target) in seen:
+        notes.append(f"{i}: kruhový odkaz na {cands[0]} (E-UMBRELLA-CYCLE) — přeskakuji")
+        return None, None, notes
+    try:
+        sub_text = read(target)
+    except OSError as e:                                       # pragma: no cover
+        notes.append(f"{i}: {cands[0]} se nedá přečíst ({e}) — přeskakuji")
+        return None, None, notes
+    cid, cfile, cnotes = next_actionable_deep(
+        sub_text, target, seen | {os.path.realpath(target)}, depth + 1)
+    notes += cnotes
+    if not cid:
+        notes.append(f"{i}: v {cands[0]} není žádná splnitelná položka — přeskakuji")
+    return cid, cfile, notes
+
+
+def umbrella_child_on_deck(id_: str, path: str | None) -> tuple[str | None, str | None,
+                                                                list[str]]:
+    """První splnitelné DÍTĚ konkrétního deštníku — `(id, soubor, hlášky)`. (T-393)
+
+    Pro dva volající, kteří deštník nevybírají pořadím souboru:
+    `cz next --batch` (dostane jmenovitý seznam ID) a `cz stats` (potřebuje vědět, jestli
+    je deštník ve frontě vůbec pracovatelný). `None` znamená „tenhle deštník teď nemá co
+    nabídnout" a důvod je v hláškách — nikdy to není chyba.
+    """
+    return _descend_umbrella(id_, umbrella_root(path) if path else None, frozenset(), 0)
 
 
 def state_signature(text: str) -> frozenset:
@@ -617,6 +742,11 @@ def umbrella_candidates(id_: str, root: str) -> list[str]:
         names = sorted(os.listdir(czdir))
     except OSError:
         return []
+    # Regál subchecklistu (R-10) je `<jméno>_ARCHIVE.md`, tedy sourozenec v TÉMŽE
+    # adresáři a se stejným prefixem — `czechlist/T-019-uzivatele_ARCHIVE.md` vzoru
+    # `T-019-*` vyhovuje. Bez tohohle vyloučení by první archivace dítěte deštníku
+    # udělala z `T-019` E-UMBRELLA-AMBIGUOUS a rodič by přestal jít rozbalit.
+    names = [n for n in names if not n.endswith(ARCHIVE_ITEMS_SUFFIX)]
     exact = id_ + ".md"
     if exact in names:
         return [exact]
@@ -699,18 +829,57 @@ def _umbrella_cycle_errors(path: str) -> list[str]:
     return sorted(set(errs))
 
 
-def _umbrella_errors(text: str) -> list[str]:
-    """umbrella se kontroluje CELÁ: [x] rodič nesmí mít neuzavřené dítě."""
+def _umbrella_errors(text: str, path: str | None = None) -> list[str]:
+    """umbrella se kontroluje CELÁ: [x] rodič nesmí mít neuzavřené dítě.
+
+    S `path` se kontroluje nad OVERLAY (R-10) — jinak by stačilo archivovat dítě a
+    kontrola by o něm přestala vědět, tedy tiše přestala platit."""
     errs: list[str] = []
-    state_by = {i: s for (s, i, _) in parse_items(text)}
+    scope = read_overlay(path, text) if path else text
+    state_by = {i: s for (s, i, _) in parse_items(scope)}
     kids: dict[str, list[str]] = {}
-    for child, par in parent_of(text).items():
+    for child, par in parent_of(scope).items():
         kids.setdefault(par, []).append(child)
     for parent, children in kids.items():
         if state_by.get(parent) == "x":
             open_kids = [k for k in children if state_by.get(k) not in ("x", "-")]
             if open_kids:
                 errs.append(f"umbrella {parent} [x], ale děti nejsou hotové: {open_kids}")
+    return errs
+
+
+def _archive_errors(text: str, path: str | None) -> list[str]:
+    """Regál (R-10) je přesun, ne kopie ani skládka. Tři věty, každá za jednu škodu,
+    která by jinak byla TICHÁ:
+
+    - **`E-ARCHIVE-DUP`** — ID nesmí žít v obou souborech naráz. Dvojník znamená, že
+      `cz stats` počítá položku dvakrát a `cz done` mění tu kopii, kterou nikdo nečte.
+    - **`E-ARCHIVE-OPEN`** — do regálu patří jen `[x]`/`[-]`. Otevřená položka odložená
+      do regálu zmizí z fronty, a přitom `cz check` mlčí: nikdo ji nehledá.
+    - **povinná pole** — `[x]` bez proofu se archivací nesmí „uklidit". Kontrola drží
+      dál, jen se ptá regálu.
+    """
+    if not path:
+        return []
+    a = archive_text(path, text)
+    if not a.strip():
+        return []
+    errs: list[str] = []
+    live = {i for (_s, i, _d) in parse_items(text)}
+    arch = [(s, i) for (s, i, _d) in parse_items(a)]
+    both = sorted({i for (_s, i) in arch if i in live})
+    if both:
+        errs.append(f"E-ARCHIVE-DUP: ID je v živém souboru i v regálu: {both[:10]}"
+                    + (f" (… a dalších {len(both) - 10})" if len(both) > 10 else ""))
+    ids = [i for (_s, i) in arch]
+    adup = sorted({i for i in ids if ids.count(i) > 1})
+    if adup:
+        errs.append(f"E-ARCHIVE-DUP: duplicitní ID uvnitř regálu: {adup[:10]}")
+    open_ = sorted({i for (s, i) in arch if s not in ("x", "-")})
+    if open_:
+        errs.append(f"E-ARCHIVE-OPEN: v regálu leží nehotová položka: {open_[:10]} "
+                    f"— do regálu smí jen [x] a [-]")
+    errs += [f"regál: {e}" for e in _item_field_errors(a)]
     return errs
 
 
@@ -721,8 +890,9 @@ def lint(text: str, path: str | None = None) -> list[str]:
     """Blokující nálezy. `path` je volitelný — teprve s ním jdou kontroly, které
     sahají na disk (rozlišení cíle [>↑], cykly mezi soubory). Bez něj zůstává lint
     čistě textový (zpětná kompatibilita: `lint(text)` funguje dál)."""
-    errs = _item_field_errors(text) + _umbrella_errors(text) + _lock_errors(text)
+    errs = _item_field_errors(text) + _umbrella_errors(text, path) + _lock_errors(text)
     errs += _umbrella_link_errors(text, path)
+    errs += _archive_errors(text, path)
     if path and umbrella_items(text):
         errs += _umbrella_cycle_errors(path)
     # duplicitní ID
@@ -876,12 +1046,177 @@ def _log_dual_warnings(text: str, path: str | None) -> list[str]:
     return []
 
 
+_PARENT_META_RE = re.compile(r"(?m)^- parent:[ \t]*(" + ID_PATTERN + r")[ \t]*$")
+
+
+def _known_item_ids(text: str, path: str | None) -> set[str]:
+    """ID, na která smí `depends-on` v tomhle souboru ukázat: položky živého souboru
+    + jeho regálu. U SUBCHECKLISTU (`## Meta` má `parent:`) k tomu ještě kořen a jeho
+    regál — dítě běžně čeká na kořenovou položku (`T-344.4` → `T-334`) a to je legální.
+
+    Nahoru (dítě → kořen) je to JEDEN soubor a jen při `cz check`. Dolů (kořen → děti)
+    se nesestupuje vůbec, viz `_dep_resolution_warnings`."""
+    ids = {i for (_s, i, _d) in parse_items(text)} | archived_ids(path, text)
+    if not path or not _PARENT_META_RE.search(text):
+        return ids
+    root_file = os.path.join(umbrella_root(path), "CHECKLIST.md")
+    if not os.path.exists(root_file):
+        return ids
+    try:
+        rt = read(root_file)
+    except OSError:
+        return ids
+    return ids | {i for (_s, i, _d) in parse_items(rt)} | archived_ids(root_file, rt)
+
+
+def _dep_resolution_warnings(text: str, path: str | None) -> list[str]:
+    """W-DEP-UNRESOLVED (T-390) — `depends-on` na ID, které v dosahu souboru NEEXISTUJE.
+
+    **Proč je to varování, a ne kosmetika:** nesplněná závislost položku tiše vyřadí
+    z `actionable_frontier`, takže `cz next` ji nikdy nenabídne. Navenek to vypadá jako
+    „na to ještě nedošlo", ne jako chyba — a proto to nikdo nehledá. Doloženo v mBlue:
+    `T-291` čeká na `T-282.7`, které je `[x]` v `czechlist/T-282-vyber-entit-v-navigaci.md`
+    už od R241, a od té doby stálo mimo frontu, aniž by cokoli cvaklo.
+
+    **Mezisouborové `depends-on` se ZÁMĚRNĚ nezavádí** (zamčeno testem
+    `test_umbrella_next.test_child_deps_are_evaluated_inside_its_own_file`, T-322;
+    SPEC § 5.5 líné načítání). Sestup kořene do subchecklistů by musel číst
+    `czechlist/**/*.md` při KAŽDÉM `cz next`, a hlavně by nefungoval: cesta k dítěti
+    vede přes marker `[>↑]` rodiče, takže osiřelý subchecklist (rodič zrušen/ztracen)
+    zůstane mimo dosah tak jako tak, a blind glob by do `done_ids` natáhl i příkladová
+    ID ze `czechlist/SPEC-linked-umbrella.md`. Proto se to hlásí a závislost se píše jinak.
+    """
+    known = _known_item_ids(text, path)
+    root = umbrella_root(path) if path else None
+    out = []
+    for (_s, id_, deps) in parse_items(text):
+        missing = [d for d in dict.fromkeys(deps) if d not in known]
+        if not missing:
+            continue
+        hints = []
+        for d in missing:
+            # Levná nápověda BEZ čtení: ID s tečkou má prefix, na který může existovat
+            # subchecklist. Jen glob přes jména souborů, žádný sestup dovnitř.
+            head = d.split(".")[0]
+            if root and "." in d and umbrella_candidates(head, root):
+                hints.append(f"{d} (žije v {UMBRELLA_DIR}/{head}-*.md — "
+                             f"přes hranici souboru se NEROZŘEŠÍ)")
+            else:
+                hints.append(d)
+        out.append(f"W-DEP-UNRESOLVED: {id_} — depends-on: {', '.join(hints)}; "
+                   f"takové ID není ani v souboru, ani v regálu, takže závislost už nikdy "
+                   f"nebude [x] a položka se NIKDY neobjeví ve frontě (`cz next`). "
+                   f"Přepiš závislost na ID v dosahu, nebo ji zruš a důvod napiš do notes")
+    return out
+
+
+_ANCHOR_LINK_RE = re.compile(r"\]\(([A-Za-z0-9_./-]+\.md)#([^)\s]+)\)")
+_HEADING_ID_RE = re.compile(r"(?m)^#{1,6}[ \t]+`?(" + ID_PATTERN + r")`?\b")
+
+
+def _archive_anchor_warnings(text: str, path: str | None) -> list[str]:
+    """W-ANCHOR-BROKEN (T-391) — odkaz `[…](ARCHIV.md#kotva)` na kotvu, která tam není.
+
+    Dlouhá próza žije v archivech a v checklistu po ní zbyl JEN tenhle odkaz, takže
+    rozbitá kotva znamená, že se k zadání nikdo nedostane. Selže to tiše: soubor
+    existuje, prohlížeč jen skočí na začátek. Doloženo `T-331`, jejíž `proof:` mířil na
+    `#t-331-proof` — nadpis s tím suffixem nikdy nevznikl.
+
+    **Kotva se rozřešuje podle KONVENCE projektu, ne podle GitHub sluggeru:** odkazuje se
+    `#<id>` a v archivu stojí `### <ID>` nebo `### <ID> — název`. Kdyby se počítal plný
+    slug, byl by „rozbitý" i nadpis s názvem, tedy 438 odkazů ze 439 — varování, které
+    křičí na všechno, nepřečte nikdo. Rozhoduje ID v nadpisu.
+    """
+    if not path:
+        return []
+    base = os.path.dirname(os.path.abspath(path)) or "."
+    ids_by_file: dict[str, set[str] | None] = {}
+    out = []
+    for tgt, anchor in dict.fromkeys(_ANCHOR_LINK_RE.findall(text)):
+        if tgt not in ids_by_file:
+            full = os.path.join(base, tgt)
+            try:
+                ids_by_file[tgt] = {m.lower() for m in _HEADING_ID_RE.findall(read(full))}
+            except OSError:
+                ids_by_file[tgt] = None
+        known = ids_by_file[tgt]
+        if known is None:
+            out.append(f"W-ANCHOR-BROKEN: odkaz na {tgt}#{anchor} — soubor {tgt} neexistuje")
+        elif anchor.lower() not in known:
+            out.append(f"W-ANCHOR-BROKEN: {tgt}#{anchor} — v {tgt} žádný nadpis s tímhle ID "
+                       f"není; odkaz vypadá živě, ale skočí na začátek souboru "
+                       f"(kotva se píše `#<id>`, tj. `#t-331`, ne `#t-331-proof`)")
+    return out
+
+
+_SUBCHECKLIST_FILE_RE = re.compile(rf"^({ID_PATTERN})(?:-.*)?\.md$")
+_UMBRELLA_MARKER_ID_RE = re.compile(rf"(?m)^\s*- \[{UMBRELLA_LINKED}\]\s*`({ID_PATTERN})`")
+
+
+def _orphan_subchecklist_warnings(text: str, path: str | None) -> list[str]:
+    """W-SUBCHECKLIST-ORPHAN (T-392) — soubor v `czechlist/`, jehož rodič v checklistu NENÍ.
+
+    Opačný směr než `W-UMBRELLA-MISSING`: ta hlásí marker bez souboru, tahle soubor bez
+    markeru. Selže to úplně tiše, protože **jediná cesta k dětem vede přes marker `[>↑]`
+    rodiče** — bez něj `cz next` nesestoupí, `cz stats` subchecklist nepočítá a jeho
+    otevřené děti nikdo neuvidí ve frontě. Soubor přitom dál existuje a vypadá živě.
+
+    Doloženo v mBlue: `T-282` (53 KB, 7 dětí, dvě doslovná rozhodnutí Dana) zmizel
+    z `CHECKLIST.md` splicem v `50d7ce4` (R244) a **52 kol** to nikdo nezaznamenal;
+    `cz check --since` to nechytí, protože ID zmizelo dřív a od té doby je stav
+    konzistentní sám se sebou. Je to týž druh vady, jaký `0fce302` opravovalo u hlavičky
+    sekce — splice, který sežral řádek, ne obsah.
+
+    **Cena je nulová, dokud je čisto** (§ 5.5 líné načítání): napřed jen `listdir` a dvě
+    množinová porovnání proti živému souboru a regálu. Teprve když nějaký kandidát na
+    sirotka zbude, dočte se `czechlist/*.md` — kvůli vnořeným deštníkům, které smí na
+    kořenové ID ukázat z jiného subchecklistu. Ve zdravém projektu k tomu nedojde.
+    """
+    if not path or _PARENT_META_RE.search(text):
+        return []                       # subchecklist kořen nekontroluje
+    root = umbrella_root(path)
+    czdir = os.path.join(root, UMBRELLA_DIR)
+    try:
+        names = sorted(os.listdir(czdir))
+    except OSError:
+        return []
+    known = {i for (_s, i, _d) in parse_items(text)} | archived_ids(path, text)
+    cands = {}
+    for name in names:
+        m = _SUBCHECKLIST_FILE_RE.match(name)
+        # ID s tečkou je dítě CIZÍHO subchecklistu — kořen o něm vědět nemá (§ 5.5).
+        if not m or "." in m.group(1) or m.group(1) in known:
+            continue
+        cands[m.group(1)] = name
+    if not cands:
+        return []
+    for name in names:                  # až teď se čte: vnořený deštník smí ukazovat z jiného souboru
+        if not name.endswith(".md"):
+            continue
+        try:
+            markers = _UMBRELLA_MARKER_ID_RE.findall(read(os.path.join(czdir, name)))
+        except OSError:
+            continue
+        for id_ in markers:
+            if cands.get(id_) not in (None, name):   # sám na sebe se neukotví (E-UMBRELLA-CYCLE)
+                del cands[id_]
+    base = os.path.basename(path)
+    return [f"W-SUBCHECKLIST-ORPHAN: {UMBRELLA_DIR}/{cands[i]} — ID {i} není ani v {base}, "
+            f"ani v regálu, ani v jiném subchecklistu, takže ten soubor NEMÁ RODIČE. "
+            f"K dětem se chodí jen přes marker `[>↑]` rodiče: `cz next` do souboru "
+            f"nesestoupí, `cz stats` ho nepočítá a jeho otevřené položky nikdo neuvidí ve "
+            f"frontě. Vrať položku {i} do checklistu (staré znění najdeš přes "
+            f"`git log -S'`{i}`' -- {base}`), nebo soubor smaž, je-li opuštěný schválně"
+            for i in sorted(cands)]
+
+
 def lint_warnings(text: str, path: str | None = None) -> list[str]:
     """Neblokující nálezy (W-*). Drží se stranou od lint(), aby `cz check` a zápis
     kvůli varování nespadly — SPEC § 5.3 chce u chybějícího cíle varování, ne chybu."""
     return (_umbrella_link_warnings(text, path) + _hygiene_warnings(text)
             + _artifact_warnings(text, path) + _collapse_warnings(text)
-            + _log_dual_warnings(text, path))
+            + _log_dual_warnings(text, path) + _dep_resolution_warnings(text, path)
+            + _archive_anchor_warnings(text, path) + _orphan_subchecklist_warnings(text, path))
 
 
 # --------------------------------------------------------------------------- #
@@ -890,11 +1225,21 @@ def lint_warnings(text: str, path: str | None = None) -> list[str]:
 def validate(before: str, after: str, path: str | None = None) -> list[str]:
     errs: list[str] = []
     errs += _item_field_errors(after)
-    errs += _umbrella_errors(after)
+    errs += _umbrella_errors(after, path)
     errs += _umbrella_link_errors(after, path)
+    errs += _archive_errors(after, path)
 
     # 2) ID jsou neměnná (žádné nesmí zmizet)
-    lost = set(item_ids(before)) - set(item_ids(after))
+    #    R-10: archivace je PŘESUN. ID, které odešlo do regálu, nezmizelo — a naopak,
+    #    kdyby zmizelo z obou, tahle věta ho pořád chytí. Bez `path` (čistě textová
+    #    validace) platí přísnější starý tvar.
+    #    ⚠️ Odečítá se `item_ids(regál)`, NE `archived_ids(regál)`. `item_ids` bere
+    #    každé backtickované ID kdekoli v textu — tedy i pouhou ZMÍNKU. Když se s
+    #    archivovaným blokem odstěhuje zmínka o `T-315.4` z cizího `notes-agent`,
+    #    `archived_ids` (které parsuje jen hlavičky položek) o ní neví a validace
+    #    ohlásí ztracené ID, které se nikam neztratilo. Chyceno `cz check --since`
+    #    na ostré migraci mBlue, ne v testu.
+    lost = set(item_ids(before)) - set(item_ids(after)) - set(item_ids(archive_text(path)))
     if lost:
         errs.append(f"zmizela ID: {sorted(lost)}")
 

@@ -179,7 +179,11 @@ option list.
 - One item per round (plus an audit fix). Don't skip ahead.
 
 For quick human edits with real-time validation, use the `references/cz` CLI
-(`cz sync/doctor/add/done/report/resolve/diary/split/check/next`). For CI, `runner.py --check`
+(`cz sync/doctor/add/done/report/resolve/diary/split/check/next`). To keep the file thin,
+`cz slim` shortens long fields into the archive and `cz archive` moves finished `[x]`/`[-]`
+items out of the live file altogether, verbatim and with their IDs, onto a shelf
+(`<name>_ARCHIVE.md`) that `cz` still reads as an overlay — so `depends-on` on an archived
+ID still resolves and `cz show <ID>` still finds it. For CI, `runner.py --check`
 lints a single file against format and conventions.
 
 See `references/EXAMPLE.md` for a filled checklist showing every state, proofs,

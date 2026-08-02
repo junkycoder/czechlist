@@ -48,6 +48,11 @@ proof**) · `[?]` hotovo, čeká na ověření člověkem (má verify) · `[!]` 
    **Auditovaná umbrella = audit celého podstromu:** je-li poslední `[x]`
    uzavřená umbrella, nekontroluj jen její řádek, ale přezkoumej celek (integraci
    dětí). Když integrace padá → reopen umbrelly na `[>]` a založ opravné dítě.
+   **Má-li projekt regál** (`<jméno>_ARCHIVE.md`, plní ho `cz archive` — v0.11.0),
+   hotové položky v živém souboru vůbec nebudou: `[x]` a `[-]` se z něj stěhují celé
+   a i s ID. **To, že ID v `CHECKLIST.md` nevidíš, tedy neznamená „neexistuje", ale
+   „je hotové".** Předchůdce hledej `cz show <ID>`, který regál čte taky. Do regálu
+   se nepíše rukou.
 
 3. **Vyber úkol.** Vezmi první položku v pořadí souboru, která je `[ ]` a má
    všechna `depends-on` ve stavu `[x]`. Zamkni ji: přepiš na `[~]`, doplň

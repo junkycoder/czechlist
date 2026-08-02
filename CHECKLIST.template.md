@@ -33,6 +33,7 @@
 <!-- volitelně: - phase: bootstrap|active|mature  (override auto-detekce; řídí kadenci rolí) -->
 - max-kb: 60
 - max-field-lines: 10
+- max-field-bytes: 600
 - max-log-chars: 200
 <!-- Stropy, které drží soubor tenký (v0.9.0). Hlídá je NÁSTROJ, ne lidská kázeň —
      ta v referenčním nasazení selhala třikrát v osmi dnech a každý ořez stál celé kolo.
@@ -42,8 +43,14 @@
                      `cz sync --arm-size` ji nastaví, `cz slim` sráží, nahoru jen --force.
      max-field-lines delší proof/blocker/dispute/questions jde automaticky do archivu
                      pod kotvu `### <ID>` a do živého souboru stub + odkaz.
+     max-field-bytes týž archiv, ale měřeno v BAJTECH — a platí VEDLE řádkového stropu
+                     (padne-li kterýkoli, jde pole do archivu). Bez něj projde
+                     jednořádkový proof o kilobajtech, protože má `len(lines) == 1`;
+                     přesně tímhle se v referenčním nasazení přetlačila ráčna (`T-374`).
      max-log-chars   strop na řádek `cz log`; detail patří do commit message kola.
-     Cíle archivu: - archive-done: CHECKLIST_DONE.md · - archive-live: CHECKLIST_QUESTIONS.md -->
+     Cíle archivu: - archive-done: CHECKLIST_DONE.md · - archive-live: CHECKLIST_QUESTIONS.md
+     Regál hotových položek (R-10, v0.11.0): - archive-items: <jméno>_ARCHIVE.md — sem stěhuje
+     `cz archive` celé bloky `[x]`/`[-]` verbatim i s ID. Nepovinné; bez něj se nic nemění. -->
 
 ## Konvence
 <!-- Kontrakt „jak se tu pracuje". NEOVĚŘUJE se (jako Invarianty), ale agenti ho ctí.

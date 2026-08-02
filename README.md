@@ -159,7 +159,15 @@ python3 cz inbox drain --take 1,3 -s "Sekce A"          # převeď vybrané
 python3 cz slim --dry-run                       # rozvaha, nic nezapíše
 python3 cz slim
 
-# 1j) v cizím repu, kam ses czechlist zkopíroval: aktualizuj NÁSTROJ na novější vydání
+# 1j) REGÁL HOTOVÝCH POLOŽEK (v0.11.0) — `slim` nechává hotové bloky v souboru a jen
+#     krátí jejich pole; `archive` je odveze CELÉ ven, verbatim a i s ID, do
+#     `<jméno>_ARCHIVE.md`. Není to kopie — v živém souboru už nejsou. `cz` regál čte
+#     jako overlay, takže `depends-on` na archivované ID se dál rozřeší, `cz stats`
+#     hlásí táž čísla a `cz show` položku najde i tam.
+python3 cz archive --dry-run                    # rozvaha, nic nezapíše
+python3 cz archive
+
+# 1k) v cizím repu, kam ses czechlist zkopíroval: aktualizuj NÁSTROJ na novější vydání
 #     (stáhne cz + runner.py z upstreamu; --check jen zjistí, --ref přišpendlí verzi)
 python3 cz update
 
@@ -185,9 +193,11 @@ v `## Meta`:
 |---|---|---|
 | `max-kb` | 60 | `cz check` nad stropem **padá** (`E-FILE-SIZE`). Zápis, který soubor nad stropem ještě **zvětší**, se odmítne; **zmenšující projde vždycky**, aby zůstala průchozí cesta ven. |
 | `max-field-lines` | 10 | delší `proof`/`blocker`/`dispute`/`questions` jde automaticky do archivu pod kotvu `### <ID>`, do živého souboru stub + odkaz |
+| `max-field-bytes` | 600 | týž archiv, ale měřeno v **bajtech** — platí **vedle** řádkového stropu (padne-li kterýkoli, jde pole do archivu). Bez něj projde jednořádkový proof o kilobajtech, protože má `len(lines) == 1` |
 | `max-log-chars` | 200 | strop na řádek `cz log`; delší se **odmítne** — detail patří do commit message kola, kde ho git indexuje |
 | `archive-done` | `CHECKLIST_DONE.md` | kam se sbalují hotové položky |
 | `archive-live` | `CHECKLIST_QUESTIONS.md` | kam jde dlouhý kontext otevřených položek |
+| `archive-items` | `<jméno>_ARCHIVE.md` | regál pro `cz archive` — celé hotové bloky verbatim i s ID (v0.11.0). Nepovinný: bez něj se projekt chová přesně jako předtím |
 
 **Existující projekt nic neshodí.** Dokud `max-kb` v `## Meta` není, `E-FILE-SIZE`
 se nehlásí — jen varování s příkazem, který to spraví:
@@ -213,7 +223,7 @@ Obě běží přes skutečný `runner.py`, takže zároveň ověřují validaci 
 
 ```
 runner.py                 model-agnostický runner (smyčka + validace + fail-fast + --check lint)
-cz                        CLI pro lidský vstup s realtime validací (vč. `cz sync`/`cz doctor`/`cz stats`/`cz log`/`cz last`/`cz show`)
+cz                        CLI pro lidský vstup s realtime validací (vč. `cz sync`/`cz doctor`/`cz stats`/`cz log`/`cz last`/`cz show`/`cz archive`)
 CHECKLIST.template.md      prázdná šablona k okamžitému použití
 LICENSE                    MIT
 .env.local.example         vzor pro tokeny (zkopíruj na .env.local, negituje se)

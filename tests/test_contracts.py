@@ -3,20 +3,21 @@
 
     python3 tests/test_contracts.py
 
-PROČ TAKHLE: `test/czechlist/test_umbrella.py` (29) a `test_umbrella_next.py` (19)
-jsou soubory mBlue, zrcadlené sem **bajtově shodně**. Nesmí se v nich měnit ani řádek —
-když je změna nástroje nutí měnit, je to nález, ne úprava testu (zadání v0.9.0). Proto
-se sem nekopírují upravené, ale tak jak jsou, a **do stejné hloubky cesty**: obojí si
-počítá `ROOT` jako tři adresáře nad sebou, takže `test/czechlist/` musí zůstat
-`test/czechlist/`, jinak by si načetly cizí `runner.py`.
+PROČ TAKHLE: pět souborů v `test/czechlist/` — `test_archive.py`, `test_packet_axioms.py`,
+`test_slim_proof.py`, `test_umbrella.py` a `test_umbrella_next.py` — jsou soubory mBlue,
+zrcadlené sem **bajtově shodně**. Nesmí se v nich měnit ani řádek — když je změna nástroje
+nutí měnit, je to nález, ne úprava testu (zadání v0.9.0). Proto se sem nekopírují upravené,
+ale tak jak jsou, a **do stejné hloubky cesty**: všechny si počítají `ROOT` jako tři
+adresáře nad sebou, takže `test/czechlist/` musí zůstat `test/czechlist/`, jinak by si
+načetly cizí `runner.py`.
 
 Ověření shody s upstreamem kontraktu:
 
     diff -r ../mblue/test/czechlist test/czechlist   # musí být prázdný
 
-Tenhle soubor je jen spouštěč. Dělá jedinou věc navíc: `TestRealProject` (2 testy)
-čte živý `CHECKLIST.md` projektu, který czechlist řídí — v repu samotného nástroje
-žádný takový není, takže se ty dva přeskočí. V mBlue běží dál a jsou tam smysluplné.
+Tenhle soubor je jen spouštěč. Dělá jedinou věc navíc: 9 testů čte živý `CHECKLIST.md`
+projektu, který czechlist řídí — v repu samotného nástroje žádný takový není, takže se
+přeskočí (a spouštěč je vyjmenuje). V mBlue běží dál a jsou tam smysluplné.
 """
 import importlib.machinery
 import importlib.util
@@ -30,6 +31,11 @@ CONTRACT_DIR = os.path.join(ROOT, "test", "czechlist")
 # Testy vázané na živý checklist řízeného projektu, ne na nástroj. Přeskakují se jen
 # tehdy, když tu žádný živý checklist není — v mBlue se pouštějí normálně.
 ENV_BOUND = {"TestRealProject"}
+# Vazba na živý checklist nemusí být znát na třídě: `TestBlockedUmbrellaIsNotInTheFrontier`
+# je jinak čistě nástrojová a jeden její test sahá na `<ROOT>/CHECKLIST.md`. mBlue takové
+# testy pojmenovává prefixem `test_real_project_*`, tak se držíme jeho konvence. Prefix je
+# schválně celý: `test_really_*` a `test_real_field_*` jsou normální testy nástroje.
+ENV_BOUND_PREFIXES = ("test_real_project",)
 
 
 def _load(name, path):
@@ -51,7 +57,9 @@ def load_tests(loader, standard_tests, pattern):    # noqa: ARG001 (unittest pro
         mod = _load(f"contract_{fn[:-3]}", os.path.join(CONTRACT_DIR, fn))
         for case in loader.loadTestsFromModule(mod):
             for test in case:
-                if type(test).__name__ in ENV_BOUND and not has_live_checklist:
+                env_bound = (type(test).__name__ in ENV_BOUND
+                             or test.id().rsplit(".", 1)[-1].startswith(ENV_BOUND_PREFIXES))
+                if env_bound and not has_live_checklist:
                     skipped.append(test.id().split(".", 1)[-1])
                     continue
                 suite.addTest(test)
